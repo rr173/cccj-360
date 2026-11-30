@@ -1,0 +1,33 @@
+"""Run the notes service: ``python -m notes_service``."""
+
+from __future__ import annotations
+
+import argparse
+import os
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Multi-tenant notes service with online restore")
+    parser.add_argument("--host", default=os.environ.get("NOTES_HOST", "127.0.0.1"))
+    parser.add_argument("--port", type=int, default=int(os.environ.get("NOTES_PORT", "8000")))
+    parser.add_argument("--data-dir", default=os.environ.get("NOTES_DATA_DIR", "./data"))
+    parser.add_argument("--debug", action="store_true", default=os.environ.get("NOTES_DEBUG") == "1")
+    parser.add_argument("--workers", type=int, default=int(os.environ.get("NOTES_WORKERS", "1")))
+    args = parser.parse_args()
+
+    os.environ["NOTES_DATA_DIR"] = str(args.data_dir)
+    os.environ["NOTES_DEBUG"] = "1" if args.debug else "0"
+
+    import uvicorn
+
+    uvicorn.run(
+        "notes_service.server:app",
+        host=args.host,
+        port=args.port,
+        workers=args.workers if args.workers > 1 else None,
+        log_level="info",
+    )
+
+
+if __name__ == "__main__":
+    main()
