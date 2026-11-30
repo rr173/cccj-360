@@ -18,7 +18,7 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -126,6 +126,101 @@ CREATE TABLE IF NOT EXISTS boots (
 CREATE INDEX IF NOT EXISTS idx_request_log_tenant ON request_log(tenant, gen, state);
 CREATE INDEX IF NOT EXISTS idx_workspaces_tenant ON workspaces(tenant, status);
 CREATE INDEX IF NOT EXISTS idx_restores_tenant ON restores(tenant, status);
+
+-- ------------------------------------------------------------ attachments
+-- Per-tenant quota overrides.  The default limit comes from deployment
+-- configuration (NOTES_TENANT_QUOTA_BYTES); a row here wins for one tenant.
+CREATE TABLE IF NOT EXISTS tenant_limits (
+    tenant       TEXT PRIMARY KEY,
+    quota_bytes  INTEGER NOT NULL,
+    updated_at   REAL NOT NULL
+);
+
+-- One row per distinct (tenant, sha256) content blob.  A blob is counted once
+-- against the tenant's quota regardless of how many uploads/notes/snapshots
+-- reference it.  Rows are inserted on verification and deleted when the last
+-- retention source disappears (the on-disk file is unlinked just after).
+CREATE TABLE IF NOT EXISTS blobs (
+    tenant       TEXT NOT NULL,
+    sha256       TEXT NOT NULL,
+    size_bytes   INTEGER NOT NULL,
+    status       TEXT NOT NULL DEFAULT 'present',  -- present | orphaned (transient)
+    created_at   REAL NOT NULL,
+    reclaimed_at REAL,
+    PRIMARY KEY (tenant, sha256)
+);
+
+-- Client-issued upload credentials.  An upload reserves quota the moment it is
+-- created, before any byte is received.  States:
+--   open       credential valid, bytes may be (re)sent until expires_at
+--   completed  bytes verified against the declared sha256/length; referenceable
+--   cancelled  client cancelled; no completion or new references allowed
+--   expired    credential past its expiry; terminal, reservation released
+--   failed     terminal rejection (e.g. never recoverable); reservation released
+CREATE TABLE IF NOT EXISTS uploads (
+    upload_id    TEXT PRIMARY KEY,
+    tenant       TEXT NOT NULL,
+    sha256       TEXT NOT NULL,
+    size_bytes   INTEGER NOT NULL,
+    status       TEXT NOT NULL,    -- open | completed | cancelled | expired | failed
+    expires_at   REAL NOT NULL,
+    created_at   REAL NOT NULL,
+    completed_at REAL,
+    cancelled_at REAL,
+    error        TEXT,
+    owner_boot   TEXT,             -- boot currently streaming bytes (PUT in flight)
+    UNIQUE (tenant, upload_id)
+);
+
+-- Attachment association of a note in one workspace generation.  Stored in the
+-- control DB (not the per-generation workspace file) so quota and retention
+-- bookkeeping stays in one transaction.  A row is a retention source for the
+-- blob it names.  Snapshots fix exactly this set at snapshot time.
+CREATE TABLE IF NOT EXISTS note_attachments (
+    tenant       TEXT NOT NULL,
+    gen          INTEGER NOT NULL,
+    note_id      TEXT NOT NULL,
+    attachment_id TEXT NOT NULL,
+    sha256       TEXT NOT NULL,
+    size_bytes   INTEGER NOT NULL,
+    filename     TEXT,
+    media_type   TEXT,
+    added_at     REAL NOT NULL,
+    PRIMARY KEY (tenant, gen, note_id, attachment_id)
+);
+
+-- Blob references retained by a snapshot.  Rows are written while the snapshot
+-- is being made and hold the blobs until the snapshot is reclaimed, so removing
+-- an attachment from the live note never breaks downloads from an old snapshot.
+CREATE TABLE IF NOT EXISTS snapshot_attachments (
+    snapshot_id  TEXT NOT NULL,
+    tenant       TEXT NOT NULL,
+    note_id      TEXT NOT NULL,
+    sha256       TEXT NOT NULL,
+    size_bytes   INTEGER NOT NULL,
+    attachment_id TEXT NOT NULL,
+    filename     TEXT,
+    media_type   TEXT,
+    PRIMARY KEY (snapshot_id, attachment_id)
+);
+
+-- In-flight downloads pin their blobs for the response lifetime, mirroring how
+-- a streaming read pins its workspace generation.  The pin is taken in the same
+-- transaction that validates the live note->blob association, before any byte.
+CREATE TABLE IF NOT EXISTS attachment_downloads (
+    download_id  TEXT PRIMARY KEY,
+    tenant       TEXT NOT NULL,
+    sha256       TEXT NOT NULL,
+    owner_boot   TEXT,
+    started_at   REAL NOT NULL,
+    finished_at  REAL
+);
+
+CREATE INDEX IF NOT EXISTS idx_uploads_tenant ON uploads(tenant, status, expires_at);
+CREATE INDEX IF NOT EXISTS idx_note_att_lookup ON note_attachments(tenant, gen, note_id);
+CREATE INDEX IF NOT EXISTS idx_note_att_blob ON note_attachments(tenant, sha256);
+CREATE INDEX IF NOT EXISTS idx_snap_att ON snapshot_attachments(tenant, sha256);
+CREATE INDEX IF NOT EXISTS idx_downloads_blob ON attachment_downloads(tenant, sha256, finished_at);
 """
 
 

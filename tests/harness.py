@@ -27,10 +27,11 @@ def free_port() -> int:
 
 
 class Server:
-    def __init__(self, data_dir: str, debug: bool = True, port: int | None = None):
+    def __init__(self, data_dir: str, debug: bool = True, port: int | None = None, extra_env: dict | None = None):
         self.data_dir = data_dir
         self.port = port or free_port()
         self.debug = debug
+        self.extra_env = extra_env or {}
         self.proc: subprocess.Popen | None = None
         self.base = f"http://127.0.0.1:{self.port}"
 
@@ -40,6 +41,7 @@ class Server:
         env["NOTES_DEBUG"] = "1" if self.debug else "0"
         env["NOTES_STALE_AFTER"] = "2"
         env["NOTES_PAUSE_TIMEOUT"] = "30"
+        env.update(self.extra_env)
         env["PYTHONPATH"] = str(WORKSPACE)
         self.proc = subprocess.Popen(
             [

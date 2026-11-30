@@ -63,6 +63,7 @@ def create_snapshot(
     notes: list[dict],
     snapshot_id: str | None = None,
     fault_hook=None,
+    attachments: list[dict] | None = None,
 ) -> dict:
     snapshots_root = Path(snapshots_root)
     snapshots_root.mkdir(parents=True, exist_ok=True)
@@ -105,6 +106,22 @@ def create_snapshot(
                 }
             )
         _fsync_dir(notes_dir)
+        # Attachment associations fixed at snapshot time.  The blob bytes
+        # themselves live in the content-addressed attachment store and are
+        # pinned by the control DB's snapshot_attachments rows; the manifest
+        # records the same associations so a restored workspace rebuilds them.
+        attachment_entries = []
+        for a in sorted(attachments or [], key=lambda x: (x["note_id"], x["attachment_id"])):
+            attachment_entries.append(
+                {
+                    "note_id": a["note_id"],
+                    "attachment_id": a["attachment_id"],
+                    "sha256": a["sha256"],
+                    "size_bytes": int(a["size_bytes"]),
+                    "filename": a.get("filename"),
+                    "media_type": a.get("media_type"),
+                }
+            )
         body = {
             "format": "note-snapshot/1",
             "tenant": tenant,
@@ -112,6 +129,7 @@ def create_snapshot(
             "created_at": time.time(),
             "note_count": len(entries),
             "notes": entries,
+            "attachments": attachment_entries,
         }
         body_bytes = canonical_json(body)
         manifest = dict(body)
@@ -202,7 +220,40 @@ def load_snapshot(snapshots_root: Path, snapshot_id: str, expect_tenant: str) ->
         if note.get("note_id") != note_id or not isinstance(note.get("version"), int):
             raise SnapshotInvalid("note payload inconsistent with manifest")
         notes.append(note)
-    return {"manifest": manifest, "notes": notes}
+    # Attachments are optional in the on-disk format: snapshots written before
+    # attachments existed simply restore notes with no files.
+    attachment_entries = manifest.get("attachments", [])
+    if not isinstance(attachment_entries, list):
+        raise SnapshotInvalid("attachments section is malformed")
+    attachments = []
+    seen_att: set[tuple[str, str]] = set()
+    for a in attachment_entries:
+        try:
+            note_id = a["note_id"]
+            attachment_id = a["attachment_id"]
+            digest = a["sha256"]
+            size = int(a["size_bytes"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise SnapshotInvalid("malformed attachment entry") from exc
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise SnapshotInvalid("attachment sha256 malformed")
+        if size < 0:
+            raise SnapshotInvalid("attachment size malformed")
+        key = (note_id, attachment_id)
+        if key in seen_att:
+            raise SnapshotInvalid("duplicate attachment entry")
+        seen_att.add(key)
+        attachments.append(
+            {
+                "note_id": note_id,
+                "attachment_id": attachment_id,
+                "sha256": digest,
+                "size_bytes": size,
+                "filename": a.get("filename"),
+                "media_type": a.get("media_type"),
+            }
+        )
+    return {"manifest": manifest, "notes": notes, "attachments": attachments}
 
 
 def delete_snapshot(snapshots_root: Path, snapshot_id: str) -> bool:

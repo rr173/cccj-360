@@ -30,6 +30,7 @@ VALID_POINTS = {
     "prepare_before_publish",
     "switch_before_commit",
     "switch_after_commit",
+    "attachment_download_start",
 }
 
 

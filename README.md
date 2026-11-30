@@ -16,14 +16,21 @@ python3 -m pip install --user --break-system-packages fastapi uvicorn httpx pyte
 # run the service (debug mode enables pause points)
 python3 -m notes_service --port 8000 --data-dir ./data --debug
 
+# configure the per-tenant attachment quota and credential lifetime
+python3 -m notes_service --port 8000 --data-dir ./data \
+    --tenant-quota-bytes 104857600 --upload-ttl-seconds 900
+
 # or with several workers (routing is read from SQLite on every request)
 python3 -m notes_service --port 8000 --data-dir ./data --debug --workers 3
 
 # run the tests (start real server subprocesses)
 python3 -m pytest tests/ -q
 
-# run the real-files demo of the four scenarios
+# run the real-files demo of the four restore scenarios
 python3 demo/run_demo.py
+
+# run the real-files demo of uploads, quota races and snapshot retention
+python3 demo/run_attachment_demo.py
 ```
 
 ## Layout on disk
@@ -31,15 +38,22 @@ python3 demo/run_demo.py
 ```
 data/
   state.db                     control DB: tenants, workspaces, snapshots,
-                               restores, request_log, pause_points, boots
+                               restores, request_log, pause_points, boots,
+                               uploads, blobs, note/snapshot attachments,
+                               download pins, tenant_limits
   tenants/<tenant>/
     ws-1.db                    workspace generation 1 (a complete notes DB)
     ws-2.db                    workspace generation 2 (e.g. a restored one)
     .building-ws-N.db          transient build artifact (never referenced)
   snapshots/<snapshot_id>/
     manifest.json              tenant, source gen, per-note length+sha256,
-                               and the hash of the canonical manifest body
+                               attachment associations, and the hash of the
+                               canonical manifest body
     notes/<file>.json          one file per note
+  attachments/<tenant>/
+    <shard>/<sha256>           verified content-addressed blob (one per digest)
+    tmp/.upload-<id>.<attempt>.part
+                               streamed bytes of an in-flight upload attempt
 ```
 
 `tenants.current_gen` in `state.db` is the single source of truth for routing.
@@ -156,6 +170,7 @@ release any gate.
 | `prepare_before_publish` | candidate file placed, before restore marked prepared |
 | `switch_before_commit` | inside switch, before the DB commit |
 | `switch_after_commit` | switch committed, before the response returns |
+| `attachment_download_start` | blob pinned for a download, before any byte |
 
 ```
 GET  /debug/pauses                       list waiting gates (+ token)
@@ -166,15 +181,110 @@ POST /debug/pauses/release  {point}      release all at a point
 ## Notes API
 
 ```
-POST /v1/tenants/{t}/notes                 {note_id?, title?, body?}
-PUT  /v1/tenants/{t}/notes/{note_id}       {version, title?, body?}   (optimistic)
+POST /v1/tenants/{t}/notes                 {note_id?, title?, body?, attachments?}
+PUT  /v1/tenants/{t}/notes/{note_id}       {version, title?, body?, attachments?}   (optimistic)
 GET  /v1/tenants/{t}/notes/{note_id}       [?stream=1&stream_delay=..]
 GET  /v1/tenants/{t}/notes                 list
-GET  /v1/tenants/{t}                       tenant status + workspaces
+GET  /v1/tenants/{t}                       tenant status + workspaces + quota
 ```
 
 Successful responses carry `x-workspace-gen` and `x-request-id`. Write
 conflicts return `409 version_conflict` with `current_version`.
+
+## Attachments and per-tenant quota
+
+Blobs are **content-addressed**: a verified `(tenant, sha256)` is stored once
+on disk and counted once against the tenant quota no matter how many uploads,
+notes or snapshots reference it. Everything is tenant-scoped — credentials,
+blobs, associations and downloads never cross tenants.
+
+### Upload flow (declare → reserve → stream → verify)
+
+```
+POST /v1/tenants/{t}/uploads
+     {upload_id, size_bytes, sha256}
+   -> 201 credential {upload_id, status:"open", expires_at, expires_in, upload_url}
+      quota is reserved BEFORE any byte is accepted.
+PUT  /v1/tenants/{t}/uploads/{upload_id}/content     (raw bytes, streamed)
+   -> 200 {status:"completed"} after length + sha256 verification; a mismatch
+      returns 422 verification_failed, publishes nothing, and leaves the
+      still-valid credential open for retry.
+GET  /v1/tenants/{t}/uploads/{upload_id}             credential state
+POST /v1/tenants/{t}/uploads/{upload_id}/cancel      release the reservation
+```
+
+Declaration rules, all enforced under one serialized SQLite write transaction:
+
+* re-sending the **same upload id with the same declaration** returns the
+  original credential and state; any different declaration for that id is
+  rejected (`409 upload_declaration_conflict`);
+* while a digest occupies quota, the **same sha256 with a different length is
+  rejected** (`409 digest_length_conflict`) for every upload id;
+* identical content from concurrent uploads reserves/counts **once**, including
+  uploads that are still open;
+* quota exhaustion returns `413 quota_exceeded` with `quota_bytes`,
+  `used_bytes`, `available_bytes` and `requested_bytes`;
+* cancelled or expired credentials can neither complete nor gain new
+  references, and immediately release what they reserved.
+
+The `PUT content` handler streams chunks to a per-attempt temp file (small
+bodies may stay in memory; large ones spool to disk), so a slow or stalled
+client never blocks other note requests.
+
+### Associating, reading and downloading
+
+`attachments` on create/update is an array of
+`{upload_id, attachment_id?, filename?, media_type?}`. Only **completed,
+unexpired** credentials of the same tenant may be referenced. On update:
+
+* field omitted → the existing attachment list is kept;
+* explicit array (including `[]`) → the whole list is replaced;
+* the existing optimistic `version` check is unchanged.
+
+Reads return each attachment's `attachment_id`, `sha256`, `size_bytes` and
+display metadata. Downloads must traverse a **current note association**:
+
+```
+GET /v1/tenants/{t}/notes/{note_id}/attachments/{attachment_id}/download
+```
+
+The association lookup, blob check and a download pin commit in one
+transaction before the first byte, so concurrent reclamation cannot unlink the
+file mid-download. Removing the live association makes the download return
+`404 attachment_not_found` even when the blob is still retained elsewhere.
+
+### Quota and retention
+
+```
+GET /v1/tenants/{t}/quota     -> {quota_bytes, used_bytes, available_bytes, ...}
+PUT  /v1/tenants/{t}/quota     {quota_bytes}                  runtime override
+POST /v1/tenants/{t}/reclaim-attachments                      force orphan sweep
+```
+
+The default per-tenant limit is configured at deployment with
+`NOTES_TENANT_QUOTA_BYTES` (or `--tenant-quota-bytes`); per-tenant seeds may
+also be placed in `<data-dir>/tenant_quotas.json`, and `PUT /quota` overrides
+them at runtime. A distinct blob is billable while **any** of these holds:
+
+1. an unexpired `open`/`completed` upload credential for its digest;
+2. a `note_attachments` row of a workspace generation not yet reclaimed;
+3. a `snapshot_attachments` row of a retained snapshot;
+4. an in-flight download that started but has not finished.
+
+Snapshots fix the attachment associations at creation: the rows are written in
+the same locked transaction that reads the generation, and the manifest carries
+an `attachments` section. Removing an attachment from the live note therefore
+never breaks a download from an older snapshot; after a restore the note serves
+the original blob through the snapshot's associations. Snapshots written before
+attachments existed have no `attachments` section and still restore cleanly.
+
+When the last retention source disappears the blob is reclaimed (on quota
+read, credential expiry/cancel, workspace/snapshot reclamation, or the explicit
+sweep endpoint), and its bytes become available again. An actively downloading
+or re-reserved blob is never deleted. On restart, partial `.part` upload files
+are swept (the client re-sends within the credential TTL), completed blobs stay
+downloadable, stale download pins are released, and garbage blob files with no
+database row are removed.
 
 ## Test map
 
@@ -189,5 +299,13 @@ conflicts return `409 version_conflict` with `current_version`.
   workspace; stale streaming reader abandoned after crash.
 - `tests/test_concurrency.py` — switch visible across 3 uvicorn workers; a
   write-vs-switch storm never loses or misroutes an acknowledged write.
+- `tests/test_attachments.py` — quota reservation before bytes; declaration /
+  digest-length / idempotency conflicts; identical content counted once;
+  verification failure retry; cancel and expiry terminality; note keep/replace/
+  omit semantics; download-through-live-association and download pinning;
+  **snapshot retention holding quota and surviving attachment removal**;
+  **parallel quota grabbing that never exceeds the limit**; slow upload not
+  blocking note traffic; **interrupted upload retry and crash/restart
+  durability**; tenant isolation; quota override and seed file.
 - `demo/run_demo.py` — real-files walkthrough of the four scenarios, printing
   the actual workspace files and DB rows at each step.

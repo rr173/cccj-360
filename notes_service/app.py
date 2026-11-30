@@ -11,7 +11,8 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from . import lifecycle, pause
-from .config import NOTE_ID_RE, REQUEST_ID_RE, Settings, validate_tenant
+from .attachments import AttachmentError
+from .config import NOTE_ID_RE, REQUEST_ID_RE, SHA256_RE, UPLOAD_ID_RE, Settings, validate_tenant
 from .engine import Admission, ApiError, Engine
 
 TENANT = "tenant"
@@ -44,6 +45,60 @@ def _body_fields(body: dict, allowed: set[str]) -> None:
     unknown = set(body) - allowed
     if unknown:
         raise ApiError(400, "unknown_fields", f"unsupported fields: {sorted(unknown)}")
+
+
+def _attachment_specs(body: dict) -> list[dict] | None:
+    """Validate the optional ``attachments`` field.
+
+    Absent -> None (keep current list on update).  An explicit list (possibly
+    empty) -> replace the list.  Each entry names a completed upload and may
+    pin its own attachment id / display metadata.
+    """
+    if "attachments" not in body:
+        return None
+    specs = body["attachments"]
+    if specs is None:
+        return []
+    if not isinstance(specs, list):
+        raise ApiError(400, "invalid_attachments", "attachments must be an array")
+    clean: list[dict] = []
+    seen: set[str] = set()
+    for i, spec in enumerate(specs):
+        if not isinstance(spec, dict):
+            raise ApiError(400, "invalid_attachment", f"attachments[{i}] must be an object")
+        unknown = set(spec) - {"upload_id", "attachment_id", "filename", "media_type"}
+        if unknown:
+            raise ApiError(400, "unknown_fields", f"unsupported attachment fields: {sorted(unknown)}")
+        upload_id = spec.get("upload_id")
+        if not isinstance(upload_id, str) or not UPLOAD_ID_RE.match(upload_id):
+            raise ApiError(400, "invalid_attachment", f"attachments[{i}].upload_id is malformed")
+        attachment_id = spec.get("attachment_id")
+        if attachment_id is not None and (
+            not isinstance(attachment_id, str) or not NOTE_ID_RE.match(attachment_id)
+        ):
+            raise ApiError(400, "invalid_attachment_id", f"attachments[{i}].attachment_id is malformed")
+        if attachment_id:
+            if attachment_id in seen:
+                raise ApiError(
+                    400, "duplicate_attachment_id",
+                    f"attachment_id {attachment_id} appears more than once",
+                )
+            seen.add(attachment_id)
+        filename = spec.get("filename")
+        if filename is not None and not isinstance(filename, str):
+            raise ApiError(400, "invalid_attachment", f"attachments[{i}].filename must be a string")
+        media_type = spec.get("media_type")
+        if media_type is not None and not isinstance(media_type, str):
+            raise ApiError(400, "invalid_attachment", f"attachments[{i}].media_type must be a string")
+        clean.append(
+            {
+                "upload_id": upload_id,
+                "attachment_id": attachment_id,
+                "filename": filename,
+                "media_type": media_type,
+            }
+        )
+    return clean
 
 
 def _maybe_pause(engine: Engine, request: Request, point: str, adm: Admission | None, detail=None):
@@ -89,6 +144,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 await asyncio.sleep(settings.heartbeat_interval)
                 try:
                     await asyncio.to_thread(lifecycle.heartbeat, engine.db, boot_id)
+                    # Expired upload credentials must release their reservation
+                    # even if no client touches them again.
+                    await asyncio.to_thread(engine.attachments.sweep_expired)
                 except Exception:
                     pass
 
@@ -114,13 +172,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def api_error_handler(request: Request, exc: ApiError):
         return _err(exc)
 
+    @app.exception_handler(AttachmentError)
+    async def attachment_error_handler(request: Request, exc: AttachmentError):
+        body = {"error": {"code": exc.code, "message": exc.message}}
+        body["error"].update(exc.extra)
+        return JSONResponse(body, status_code=exc.status)
+
     # ------------------------------------------------------------------ notes
     @app.post("/v1/tenants/{tenant}/notes")
     async def create_note(request: Request):
         tenant = _tenant_from(request)
         rid = _request_id(request)
         body = await _read_json(request)
-        _body_fields(body, {"note_id", "title", "body"})
+        _body_fields(body, {"note_id", "title", "body", "attachments"})
         note_id = body.get("note_id") or "note-" + uuid.uuid4().hex
         if not NOTE_ID_RE.match(note_id):
             raise ApiError(400, "invalid_note_id", "note id is malformed")
@@ -128,12 +192,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         text = body.get("body", "")
         if not isinstance(title, str) or not isinstance(text, str):
             raise ApiError(400, "invalid_body", "title and body must be strings")
+        attachments = _attachment_specs(body)
         engine.sync_tenant(tenant)  # ensure the tenant exists (auto-provision)
         adm = await asyncio.to_thread(engine.admit, tenant, "create_note", rid, "write")
         token = _maybe_pause(engine, request, "after_admission", adm)
         await _run_gate(engine, token)
         result, status, replayed = await asyncio.to_thread(
-            engine.create_note, adm, note_id, title, text
+            engine.create_note, adm, note_id, title, text, attachments
         )
         return JSONResponse(
             _with_meta(result, adm, replayed),
@@ -148,7 +213,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not NOTE_ID_RE.match(note_id):
             raise ApiError(400, "invalid_note_id", "note id is malformed")
         body = await _read_json(request)
-        _body_fields(body, {"version", "title", "body", "expected_version"})
+        _body_fields(body, {"version", "title", "body", "expected_version", "attachments"})
         expected = body.get("version", body.get("expected_version"))
         if not isinstance(expected, int):
             raise ApiError(400, "missing_version", "integer version is required")
@@ -158,6 +223,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise ApiError(400, "invalid_body", "title must be a string")
         if text is not None and not isinstance(text, str):
             raise ApiError(400, "invalid_body", "body must be a string")
+        attachments = _attachment_specs(body)
         engine.sync_tenant(tenant)
         adm = await asyncio.to_thread(engine.admit, tenant, "update_note", rid, "write")
         token = _maybe_pause(engine, request, "after_admission", adm)
@@ -165,7 +231,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         token2 = _maybe_pause(engine, request, "before_write_commit", adm)
         await _run_gate(engine, token2)
         result, status, replayed = await asyncio.to_thread(
-            engine.update_note, adm, note_id, expected, title, text
+            engine.update_note, adm, note_id, expected, title, text, attachments
         )
         return JSONResponse(
             _with_meta(result, adm, replayed),
@@ -333,6 +399,210 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         tenant = _tenant_from(request)
         engine.sync_tenant(tenant)
         return await asyncio.to_thread(engine.tenant_status, tenant)
+
+    # -------------------------------------------------------------- attachments
+    @app.post("/v1/tenants/{tenant}/uploads")
+    async def create_upload(request: Request):
+        """Declare (client upload id, byte length, sha256) and reserve quota."""
+        tenant = _tenant_from(request)
+        body = await _read_json(request)
+        _body_fields(body, {"upload_id", "size_bytes", "sha256", "filename", "media_type"})
+        upload_id = body.get("upload_id")
+        if not isinstance(upload_id, str) or not UPLOAD_ID_RE.match(upload_id):
+            raise ApiError(400, "invalid_upload_id", "upload_id is malformed")
+        size_bytes = body.get("size_bytes")
+        if isinstance(size_bytes, bool) or not isinstance(size_bytes, int) or size_bytes < 0:
+            raise ApiError(400, "invalid_size", "size_bytes must be a non-negative integer")
+        sha256 = body.get("sha256")
+        if not isinstance(sha256, str) or not SHA256_RE.match(sha256):
+            raise ApiError(400, "invalid_sha256", "sha256 must be 64 lowercase hex characters")
+        engine.sync_tenant(tenant)
+        view = await asyncio.to_thread(
+            engine.attachments.create_upload, tenant, upload_id, size_bytes, sha256
+        )
+        return JSONResponse(view, status_code=201)
+
+    @app.get("/v1/tenants/{tenant}/uploads/{upload_id}")
+    async def get_upload(request: Request, upload_id: str):
+        tenant = _tenant_from(request)
+        if not UPLOAD_ID_RE.match(upload_id):
+            raise ApiError(400, "invalid_upload_id", "upload id is malformed")
+        return await asyncio.to_thread(engine.attachments.get_upload, tenant, upload_id)
+
+    @app.put("/v1/tenants/{tenant}/uploads/{upload_id}/content")
+    async def upload_content(request: Request, upload_id: str):
+        """Stream the bytes of an open credential.  Fully streamed: a slow or
+        stalled client never blocks other note requests (all disk/DB work runs
+        in worker threads)."""
+        tenant = _tenant_from(request)
+        if not UPLOAD_ID_RE.match(upload_id):
+            raise ApiError(400, "invalid_upload_id", "upload id is malformed")
+        # Cheap pre-check so an unusable credential is rejected before bytes.
+        view = await asyncio.to_thread(engine.attachments.get_upload, tenant, upload_id)
+        if view["status"] == "cancelled":
+            raise ApiError(409, "upload_cancelled", "upload was cancelled and cannot complete")
+        if view["status"] == "expired" or (
+            view["status"] == "open" and view["expires_in"] <= 0
+        ):
+            raise ApiError(410, "upload_expired", "upload credential is no longer valid")
+        if view["status"] == "failed":
+            raise ApiError(410, "upload_failed", "upload credential is no longer valid")
+        if view["status"] == "completed":
+            # Nothing more to do; report the already-verified credential.
+            return JSONResponse(view, status_code=200)
+        declared_size = view["size_bytes"]
+        content_length = request.headers.get("content-length")
+        if content_length is not None:
+            try:
+                if int(content_length) != declared_size:
+                    raise ApiError(
+                        400, "size_mismatch",
+                        "Content-Length does not match the declared size_bytes",
+                        declared_size_bytes=declared_size,
+                        content_length=int(content_length),
+                    )
+            except ValueError:
+                raise ApiError(400, "invalid_content_length", "Content-Length header is malformed")
+
+        tmp_path = await asyncio.to_thread(
+            engine.attachments.store.new_temp_path, tenant, upload_id
+        )
+        loop = asyncio.get_running_loop()
+
+        async def _spool():
+            import hashlib
+
+            h = hashlib.sha256()
+            written = 0
+            f = await loop.run_in_executor(None, open, tmp_path, "wb")
+            try:
+                async for chunk in request.stream():
+                    if not chunk:
+                        continue
+                    written += len(chunk)
+                    if written > declared_size:
+                        raise ApiError(
+                            400, "size_mismatch",
+                            "more bytes received than the declared size_bytes",
+                            declared_size_bytes=declared_size,
+                            received_bytes=written,
+                        )
+                    h.update(chunk)
+                    await loop.run_in_executor(None, f.write, chunk)
+            finally:
+                await loop.run_in_executor(None, f.close)
+            return written, h.hexdigest()
+
+        try:
+            written, client_hash = await _spool()
+        except ApiError:
+            await asyncio.to_thread(engine.attachments.store.remove_temp, tmp_path)
+            raise
+        except Exception as exc:  # client disconnect / transport error
+            await asyncio.to_thread(engine.attachments.store.remove_temp, tmp_path)
+            raise ApiError(499, "upload_interrupted", "upload stream was interrupted; retry with the same credential") from exc
+
+        if written != declared_size:
+            await asyncio.to_thread(engine.attachments.store.remove_temp, tmp_path)
+            raise ApiError(
+                400, "size_mismatch",
+                "fewer bytes received than the declared size_bytes; credential remains retryable",
+                declared_size_bytes=declared_size,
+                received_bytes=written,
+            )
+        # The manager re-hashes the file itself; client_hash is sanity only.
+        _ = client_hash
+        result = await asyncio.to_thread(
+            engine.attachments.complete_from_temp, tenant, upload_id, tmp_path
+        )
+        return JSONResponse(result, status_code=200)
+
+    @app.post("/v1/tenants/{tenant}/uploads/{upload_id}/cancel")
+    async def cancel_upload(request: Request, upload_id: str):
+        tenant = _tenant_from(request)
+        if not UPLOAD_ID_RE.match(upload_id):
+            raise ApiError(400, "invalid_upload_id", "upload id is malformed")
+        return await asyncio.to_thread(engine.attachments.cancel_upload, tenant, upload_id)
+
+    @app.get("/v1/tenants/{tenant}/quota")
+    async def get_quota(request: Request):
+        tenant = _tenant_from(request)
+        engine.sync_tenant(tenant)
+        return await asyncio.to_thread(engine.attachments.usage, tenant)
+
+    @app.put("/v1/tenants/{tenant}/quota")
+    async def set_quota(request: Request):
+        tenant = _tenant_from(request)
+        body = await _read_json(request)
+        _body_fields(body, {"quota_bytes"})
+        quota = body.get("quota_bytes")
+        if isinstance(quota, bool) or not isinstance(quota, int) or quota < 0:
+            raise ApiError(400, "invalid_quota", "quota_bytes must be a non-negative integer")
+        engine.sync_tenant(tenant)
+        return await asyncio.to_thread(engine.attachments.set_quota, tenant, quota)
+
+    @app.post("/v1/tenants/{tenant}/reclaim-attachments")
+    async def reclaim_attachments(request: Request):
+        tenant = _tenant_from(request)
+        return await asyncio.to_thread(engine.attachments.reclaim_orphans, tenant)
+
+    @app.get("/v1/tenants/{tenant}/notes/{note_id}/attachments/{attachment_id}/download")
+    async def download_attachment(request: Request, note_id: str, attachment_id: str):
+        """Serve blob bytes through a *current* note association; the blob is
+        pinned for the response lifetime so concurrent reclamation cannot unlink
+        it mid-download."""
+        tenant = _tenant_from(request)
+        if not NOTE_ID_RE.match(note_id) or not NOTE_ID_RE.match(attachment_id):
+            raise ApiError(400, "invalid_attachment_id", "note or attachment id is malformed")
+        info = await asyncio.to_thread(
+            engine.attachments.open_download, tenant, note_id, attachment_id
+        )
+        # Optional debug gate: the download pin is already taken atomically with
+        # the association check, so pausing here keeps the blob pinned while the
+        # test removes the note association / reclaims blobs concurrently.
+        if engine.s.debug and request.query_params.get("pause") == "attachment_download_start":
+            token = pause.create_gate(
+                engine.db,
+                "attachment_download_start",
+                tenant,
+                None,
+                detail={"attachment_id": attachment_id, "download_id": info["download_id"]},
+                owner_boot=engine.boot_id,
+            )
+            await _run_gate(engine, token)
+
+        async def stream_file():
+            try:
+                with open(info["path"], "rb") as f:
+                    while True:
+                        chunk = await asyncio.to_thread(f.read, 1024 * 1024)
+                        if not chunk:
+                            break
+                        yield chunk
+            finally:
+                await asyncio.to_thread(engine.attachments.finish_download, info["download_id"])
+
+        filename = info.get("filename") or attachment_id
+        media_type = info.get("media_type") or "application/octet-stream"
+        # RFC 6266/5987 token fallback for non-ASCII filenames.
+        from urllib.parse import quote
+
+        headers = {
+            "Content-Length": str(info["size_bytes"]),
+            "Content-Disposition": (
+                f"attachment; filename=\"{filename.encode('ascii', 'replace').decode().replace(chr(0x3f), '_')}\"; "
+                f"filename*=UTF-8''{quote(filename)}"
+            ),
+            "x-attachment-sha256": info["sha256"],
+            "x-attachment-id": attachment_id,
+            "x-workspace-gen": str(info["gen"]),
+        }
+        return StreamingResponse(
+            stream_file(),
+            media_type=media_type,
+            headers=headers,
+            background=None,
+        )
 
     @app.post("/v1/tenants/{tenant}/workspaces/{gen}/reclaim")
     async def reclaim_workspace(request: Request, gen: int):

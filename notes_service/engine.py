@@ -42,9 +42,11 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
+import uuid
 
 from . import snapshots as snapmod
 from . import workspace as wsmod
+from .attachments import AttachmentError, AttachmentManager
 from .config import Settings, validate_tenant
 from .schema import Database
 
@@ -95,6 +97,7 @@ class Engine:
     def __init__(self, settings: Settings):
         self.s = settings
         self.db = Database(settings.state_db)
+        self.attachments = AttachmentManager(settings, self.db)
         self.boot_id = "unregistered"
 
     # ------------------------------------------------------------------ setup
@@ -102,7 +105,10 @@ class Engine:
         self.s.state_db.parent.mkdir(parents=True, exist_ok=True)
         self.s.tenants_root.mkdir(parents=True, exist_ok=True)
         self.s.snapshots_root.mkdir(parents=True, exist_ok=True)
+        self.s.attachments_root.mkdir(parents=True, exist_ok=True)
         self.db.initialize()
+        # Deployment-time per-tenant quota seeds (data/tenant_quotas.json).
+        self.attachments.seed_quotas(self.s.load_seed_quotas())
         # clean up any half-written build artifacts from a previous crash
         for tenant_dir in self.s.tenants_root.iterdir() if self.s.tenants_root.exists() else []:
             if not tenant_dir.is_dir():
@@ -118,9 +124,13 @@ class Engine:
                 import shutil
 
                 shutil.rmtree(p, ignore_errors=True)
+        # Partial upload bodies from a dead process cannot be resumed in place;
+        # the client re-sends bytes when the credential is still valid.
+        self.attachments.store.clean_stale_temps()
 
     def attach_boot(self, boot_id: str) -> None:
         self.boot_id = boot_id
+        self.attachments.attach_boot(boot_id)
 
     # ---------------------------------------------------------------- tenants
     def sync_tenant(self, tenant: str, autovivify: bool = True) -> dict:
@@ -304,6 +314,15 @@ class Engine:
         finally:
             conn.close()
 
+    @staticmethod
+    def _attachments_in_txn(conn, tenant: str, gen: int, note_id: str) -> list[dict]:
+        rows = conn.execute(
+            "SELECT attachment_id, sha256, size_bytes, filename, media_type, added_at "
+            "FROM note_attachments WHERE tenant=? AND gen=? AND note_id=? ORDER BY attachment_id",
+            (tenant, gen, note_id),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
     def _replay_read_outcome(self, adm: Admission, logrow):
         """Return (result, replayed) for a finished read, or raise its stored
         rejection.  Returns None to mean "not yet decided, proceed"."""
@@ -366,6 +385,7 @@ class Engine:
                     error="note_not_found", finish=True,
                 )
                 raise ApiError(404, "note_not_found", "note does not exist")
+            note["attachments"] = self._attachments_in_txn(conn, adm.tenant, adm.gen, note_id)
             result = {"note": note, "workspace_gen": adm.gen}
             conn.execute(
                 "UPDATE request_log SET state='finished', http_status=200, result_json=?, "
@@ -449,11 +469,13 @@ class Engine:
                     error="note_not_found", finish=True,
                 )
                 raise ApiError(404, "note_not_found", "note does not exist")
+            note = dict(row)
+            note["attachments"] = self._attachments_in_txn(conn, adm.tenant, adm.gen, note_id)
             conn.execute(
                 "UPDATE request_log SET state='streaming' WHERE request_id=?", (adm.request_id,)
             )
             conn.execute("COMMIT")
-            return dict(row)
+            return note
         except (ApiError, WorkspaceChanged):
             raise
         except Exception:
@@ -495,8 +517,20 @@ class Engine:
                     "SELECT note_id, title, body, version, updated_at FROM ws.notes ORDER BY note_id"
                 ).fetchall()
                 notes = [dict(r) for r in rows]
+                att_rows = conn.execute(
+                    "SELECT note_id, attachment_id, sha256, size_bytes, filename, media_type, added_at "
+                    "FROM note_attachments WHERE tenant=? AND gen=? ORDER BY note_id, attachment_id",
+                    (adm.tenant, adm.gen),
+                ).fetchall()
             finally:
                 pass  # connection close detaches
+            by_note: dict[str, list[dict]] = {}
+            for a in att_rows:
+                d = dict(a)
+                nid = d.pop("note_id")
+                by_note.setdefault(nid, []).append(d)
+            for note in notes:
+                note["attachments"] = by_note.get(note["note_id"], [])
             result = {"notes": notes, "workspace_gen": adm.gen}
             conn.execute(
                 "UPDATE request_log SET state='finished', http_status=200, result_json=?, "
@@ -594,6 +628,12 @@ class Engine:
             return result, status, False
         except (WorkspaceChanged, ApiError):
             raise
+        except AttachmentError as exc:
+            self._log_state(
+                adm.request_id, "rejected", http_status=exc.status,
+                error=exc.code, finish=True,
+            )
+            raise
         except _Abort as abort:
             self._log_state(
                 adm.request_id, "rejected", http_status=abort.status,
@@ -609,7 +649,7 @@ class Engine:
         finally:
             conn.close()
 
-    def create_note(self, adm: Admission, note_id: str, title: str, body: str):
+    def create_note(self, adm: Admission, note_id: str, title: str, body: str, attachments=None):
         now = _now()
 
         def apply(conn):
@@ -617,16 +657,36 @@ class Engine:
                 "INSERT INTO ws.notes(note_id, title, body, version, updated_at) VALUES (?,?,?,1,?)",
                 (note_id, title, body, now),
             )
+            if attachments is not None:
+                self.attachments.replace_note_attachments(
+                    conn, adm.tenant, adm.gen, note_id, attachments
+                )
+            atts = self._attachments_in_txn(conn, adm.tenant, adm.gen, note_id)
             return {
                 "created": True,
-                "note": {"note_id": note_id, "title": title, "body": body, "version": 1, "updated_at": now},
+                "note": {
+                    "note_id": note_id,
+                    "title": title,
+                    "body": body,
+                    "version": 1,
+                    "updated_at": now,
+                    "attachments": atts,
+                },
             }
 
         result, status, replayed = self._fenced_apply(adm, apply)
         result.pop("created", None)
         return result, status, replayed
 
-    def update_note(self, adm: Admission, note_id: str, expected_version: int, title, body):
+    def update_note(
+        self,
+        adm: Admission,
+        note_id: str,
+        expected_version: int,
+        title,
+        body,
+        attachments=None,
+    ):
         now = _now()
 
         def apply(conn):
@@ -649,6 +709,11 @@ class Engine:
                 "UPDATE ws.notes SET title=?, body=?, version=version+1, updated_at=? WHERE note_id=?",
                 (new_title, new_body, now, note_id),
             )
+            # attachments=None -> field omitted -> keep the existing list.
+            self.attachments.replace_note_attachments(
+                conn, adm.tenant, adm.gen, note_id, attachments
+            )
+            atts = self._attachments_in_txn(conn, adm.tenant, adm.gen, note_id)
             return {
                 "note": {
                     "note_id": note_id,
@@ -656,6 +721,7 @@ class Engine:
                     "body": new_body,
                     "version": int(row["version"]) + 1,
                     "updated_at": now,
+                    "attachments": atts,
                 }
             }
 
@@ -666,7 +732,9 @@ class Engine:
         # Read a consistent view of the current workspace generation.  Holding
         # the control-DB write lock blocks write commits and switches for the
         # duration of the read, so the snapshot is a single coherent generation
-        # (and its workspace file cannot be reclaimed underneath us).
+        # (and its workspace file cannot be reclaimed underneath us).  The
+        # attachment associations are copied into snapshot_attachments in the
+        # same transaction, pinning every blob before the lock is released.
         conn = self.db.connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
@@ -678,6 +746,14 @@ class Engine:
                 raise ApiError(404, "tenant_not_found", "tenant does not exist")
             gen = int(trow["current_gen"])
             path = self.s.workspace_path(tenant, gen)
+            if snapshot_id is None:
+                snapshot_id = "snap-" + uuid.uuid4().hex
+            dup = conn.execute(
+                "SELECT 1 FROM snapshots WHERE snapshot_id=?", (snapshot_id,)
+            ).fetchone()
+            if dup is not None:
+                conn.execute("ROLLBACK")
+                raise ApiError(409, "snapshot_exists", "snapshot id already exists")
             conn.execute("ATTACH DATABASE ? AS ws", (str(path),))
             try:
                 rows = conn.execute(
@@ -687,6 +763,9 @@ class Engine:
             except sqlite3.Error as exc:
                 conn.execute("ROLLBACK")
                 raise ApiError(503, "workspace_unavailable", "could not read workspace") from exc
+            attachments = self.attachments.reserve_snapshot_attachments(
+                conn, tenant, gen, snapshot_id
+            )
             conn.execute("COMMIT")
         except ApiError:
             raise
@@ -699,14 +778,22 @@ class Engine:
         finally:
             conn.close()
 
-        info = snapmod.create_snapshot(
-            self.s.snapshots_root,
-            tenant,
-            gen,
-            notes,
-            snapshot_id=snapshot_id,
-            fault_hook=fault_hook,
-        )
+        try:
+            info = snapmod.create_snapshot(
+                self.s.snapshots_root,
+                tenant,
+                gen,
+                notes,
+                snapshot_id=snapshot_id,
+                fault_hook=fault_hook,
+                attachments=attachments,
+            )
+        except BaseException:
+            # Crash/failure between the DB reservation and the directory publish:
+            # the dangling retention rows are cleaned at startup (and harmless
+            # until then since they only add retention, never remove it).
+            self.attachments.release_snapshot_attachments(snapshot_id)
+            raise
         conn = self.db.connect()
         try:
             conn.execute(
@@ -722,6 +809,10 @@ class Engine:
                     info["created_at"],
                 ),
             )
+        except Exception:
+            self.attachments.release_snapshot_attachments(snapshot_id)
+            snapmod.delete_snapshot(self.s.snapshots_root, snapshot_id)
+            raise
         finally:
             conn.close()
         return info
@@ -857,9 +948,36 @@ class Engine:
             wsmod.build_workspace(
                 self.s.tenant_root(tenant), cand_gen, data["notes"], fault_hook=fault_hook
             )
+            # Rebuild the snapshot's attachment associations on the candidate
+            # generation.  Prefer the control-DB retention rows (source of
+            # truth); fall back to the verified manifest for older data dirs.
+            retained = self.attachments.snapshot_attachments(snapshot_id)
+            if not retained and data.get("attachments"):
+                retained = data["attachments"]
+                conn = self.db.connect()
+                try:
+                    for r in retained:
+                        conn.execute(
+                            "INSERT OR IGNORE INTO snapshot_attachments(snapshot_id, tenant, note_id, "
+                            "sha256, size_bytes, attachment_id, filename, media_type) "
+                            "VALUES (?,?,?,?,?,?,?,?)",
+                            (
+                                snapshot_id, tenant, r["note_id"], r["sha256"], int(r["size_bytes"]),
+                                r["attachment_id"], r.get("filename"), r.get("media_type"),
+                            ),
+                        )
+                finally:
+                    conn.close()
+            restored_atts = self.attachments.restore_generation_attachments(
+                tenant, snapshot_id, cand_gen
+            ) if retained else []
             if fault_hook:
                 fault_hook("prepare_before_publish", {"restore_id": restore_id, "candidate_gen": cand_gen})
             self._finish_prepare(restore_id, len(data["notes"]))
+        except AttachmentError:
+            self.db_mark_restore_failed(restore_id, "snapshot attachment unavailable")
+            self._discard_candidate_row(tenant, cand_gen)
+            raise
         except Exception as exc:
             self.db_mark_restore_failed(restore_id, f"prepare_failed: {exc}")
             self._discard_candidate_row(tenant, cand_gen)
@@ -1083,6 +1201,9 @@ class Engine:
                 conn.execute("ROLLBACK")
                 raise ApiError(409, "candidate_not_discardable", "candidate is no longer a candidate")
             conn.execute(
+                "DELETE FROM note_attachments WHERE tenant=? AND gen=?", (tenant, cand_gen)
+            )
+            conn.execute(
                 "UPDATE restores SET status='discarded', discarded_at=? "
                 "WHERE restore_id=? AND status='prepared'",
                 (_now(), restore_id),
@@ -1099,6 +1220,7 @@ class Engine:
             raise
         finally:
             conn.close()
+        self.attachments.reclaim_orphans(tenant)
         return self.get_restore(tenant, restore_id)
 
     def _record_failed_restore(self, tenant, snapshot_id, restore_id, error) -> None:
@@ -1128,12 +1250,16 @@ class Engine:
                 "UPDATE workspaces SET status='discarded' WHERE tenant=? AND gen=? AND status='candidate'",
                 (tenant, gen),
             )
+            conn.execute(
+                "DELETE FROM note_attachments WHERE tenant=? AND gen=?", (tenant, gen)
+            )
         finally:
             conn.close()
         try:
             wsmod.delete_workspace(self.s.tenant_root(tenant), gen)
         except Exception:
             pass
+        self.attachments.reclaim_orphans(tenant)
 
     # -------------------------------------------------------------- reclamation
     def reclaim_workspace(self, tenant: str, gen: int, force: bool = False) -> dict:
@@ -1189,6 +1315,10 @@ class Engine:
                 "WHERE tenant=? AND gen=? AND status IN ('retired','discarded')",
                 (_now(), tenant, gen),
             )
+            # This generation's note associations no longer retain any blob.
+            conn.execute(
+                "DELETE FROM note_attachments WHERE tenant=? AND gen=?", (tenant, gen)
+            )
             # Delete the file while still holding the write lock so no admission
             # or reader can observe a half-reclaimed generation.
             wsmod.delete_workspace(self.s.tenant_root(tenant), gen)
@@ -1203,6 +1333,8 @@ class Engine:
             raise
         finally:
             conn.close()
+        # Release any blob whose last retention source was this generation.
+        self.attachments.reclaim_orphans(tenant)
         return {"tenant": tenant, "gen": gen, "status": "reclaimed", "already": False}
 
     def reclaim_snapshot(self, tenant: str, snapshot_id: str) -> dict:
@@ -1233,6 +1365,10 @@ class Engine:
                 "UPDATE snapshots SET status='reclaimed', reclaimed_at=? WHERE snapshot_id=?",
                 (_now(), snapshot_id),
             )
+            # Snapshot retention rows disappear with the snapshot directory.
+            conn.execute(
+                "DELETE FROM snapshot_attachments WHERE snapshot_id=?", (snapshot_id,)
+            )
             snapmod.delete_snapshot(self.s.snapshots_root, snapshot_id)
             conn.execute("COMMIT")
         except ApiError:
@@ -1245,6 +1381,7 @@ class Engine:
             raise
         finally:
             conn.close()
+        self.attachments.reclaim_orphans(tenant)
         return {"snapshot_id": snapshot_id, "status": "reclaimed", "already": False}
 
     # ---------------------------------------------------------------- recovery
@@ -1323,6 +1460,17 @@ class Engine:
                 finally:
                     conn.close()
                 result["broken_tenants"] += 1
+
+        # Attachment housekeeping: expire dead credentials, finish downloads
+        # orphaned by the crash, sweep garbage files, and reclaim blob files
+        # that lost every retention source.
+        conn = self.db.connect()
+        try:
+            live_boots = {r["boot_id"] for r in conn.execute("SELECT boot_id FROM boots").fetchall()}
+        finally:
+            conn.close()
+        att_rec = self.attachments.startup_recover(live_boots)
+        result["attachments"] = att_rec
         return result
 
     def _boot_alive(self, boot_id) -> bool:
@@ -1356,7 +1504,7 @@ class Engine:
             ).fetchall()
         finally:
             conn.close()
-        return {
+        view = {
             "tenant": tenant,
             "current_gen": trow["current_gen"],
             "current_dir": trow["current_dir"],
@@ -1364,6 +1512,11 @@ class Engine:
             "workspaces": [dict(r) for r in wss],
             "streaming_by_gen": {int(r["gen"]): int(r["n"]) for r in stream},
         }
+        try:
+            view["quota"] = self.attachments.usage(tenant)
+        except Exception:  # pragma: no cover - status stays readable if bookkeeping lags
+            pass
+        return view
 
     def health(self) -> dict:
         try:

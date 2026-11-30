@@ -13,10 +13,26 @@ def main() -> None:
     parser.add_argument("--data-dir", default=os.environ.get("NOTES_DATA_DIR", "./data"))
     parser.add_argument("--debug", action="store_true", default=os.environ.get("NOTES_DEBUG") == "1")
     parser.add_argument("--workers", type=int, default=int(os.environ.get("NOTES_WORKERS", "1")))
+    parser.add_argument(
+        "--tenant-quota-bytes",
+        type=int,
+        default=None,
+        help="default per-tenant attachment quota in bytes (env NOTES_TENANT_QUOTA_BYTES)",
+    )
+    parser.add_argument(
+        "--upload-ttl-seconds",
+        type=float,
+        default=None,
+        help="validity window of issued upload credentials (env NOTES_UPLOAD_TTL_SECONDS)",
+    )
     args = parser.parse_args()
 
     os.environ["NOTES_DATA_DIR"] = str(args.data_dir)
     os.environ["NOTES_DEBUG"] = "1" if args.debug else "0"
+    if args.tenant_quota_bytes is not None:
+        os.environ["NOTES_TENANT_QUOTA_BYTES"] = str(args.tenant_quota_bytes)
+    if args.upload_ttl_seconds is not None:
+        os.environ["NOTES_UPLOAD_TTL_SECONDS"] = str(args.upload_ttl_seconds)
 
     import uvicorn
 
