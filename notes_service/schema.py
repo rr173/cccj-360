@@ -18,7 +18,7 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -221,6 +221,77 @@ CREATE INDEX IF NOT EXISTS idx_note_att_lookup ON note_attachments(tenant, gen, 
 CREATE INDEX IF NOT EXISTS idx_note_att_blob ON note_attachments(tenant, sha256);
 CREATE INDEX IF NOT EXISTS idx_snap_att ON snapshot_attachments(tenant, sha256);
 CREATE INDEX IF NOT EXISTS idx_downloads_blob ON attachment_downloads(tenant, sha256, finished_at);
+
+-- ----------------------------------------------------------- offline sync
+-- One row per *text version ever issued* of a note in a workspace generation.
+-- The opaque ``credential`` is what an offline client later presents to prove
+-- which (tenant, workspace, note, version) text it edited from.  Rows are
+-- retained independently of the change log below, so a credential stays
+-- verifiable even after its change record has been pruned.  The unique
+-- (tenant, gen, note_id, version) constraint makes backfilling the
+-- pre-sync-era versions of existing notes idempotent.
+CREATE TABLE IF NOT EXISTS note_versions (
+    tenant      TEXT NOT NULL,
+    gen         INTEGER NOT NULL,
+    note_id     TEXT NOT NULL,
+    version     INTEGER NOT NULL,
+    title       TEXT NOT NULL,
+    body        TEXT NOT NULL,
+    credential  TEXT NOT NULL,
+    created_at  REAL NOT NULL,
+    PRIMARY KEY (tenant, gen, note_id, version)
+);
+
+-- Durable, append-only change log for one workspace generation.  Every write
+-- that produced a text version lands one row in commit order (a monotonically
+-- increasing per-(tenant, gen) ``seq``): both ordinary note create/update
+-- versions and versions produced by an offline-draft merge.  Each row stores
+-- the full post-write title/body, so a client replaying the log sees the exact
+-- content at that write even if the note is edited again later.  Only the most
+-- recent configured number of rows per generation is retained; pruning old
+-- rows invalidates cursors that have not delivered them (the client is told to
+-- re-sync from a full snapshot).
+CREATE TABLE IF NOT EXISTS note_changes (
+    tenant      TEXT NOT NULL,
+    gen         INTEGER NOT NULL,
+    seq         INTEGER NOT NULL,
+    note_id     TEXT NOT NULL,
+    title       TEXT NOT NULL,
+    body        TEXT NOT NULL,
+    version     INTEGER NOT NULL,
+    credential  TEXT NOT NULL,
+    origin      TEXT NOT NULL,           -- api | draft
+    created_at  REAL NOT NULL,
+    PRIMARY KEY (tenant, gen, seq)
+);
+
+-- Idempotent offline-draft submissions.  The first outcome of a
+-- (tenant, draft_id) -- applied, no-op, or a conflict with its conflict
+-- fields -- is stored durably and returned unchanged on every retry, even
+-- across restores and restarts.  A re-send carrying different content is
+-- rejected deterministically.
+CREATE TABLE IF NOT EXISTS draft_submissions (
+    tenant        TEXT NOT NULL,
+    draft_id      TEXT NOT NULL,
+    note_id       TEXT NOT NULL,
+    base_gen      INTEGER NOT NULL,
+    base_version  INTEGER NOT NULL,
+    credential    TEXT NOT NULL,
+    content_hash  TEXT NOT NULL,
+    status        TEXT NOT NULL,         -- applied | no_change | conflict | error
+    result_json   TEXT NOT NULL,
+    http_status   INTEGER NOT NULL,
+    created_at    REAL NOT NULL,
+    PRIMARY KEY (tenant, draft_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_note_versions_lookup
+    ON note_versions(tenant, gen, note_id, version);
+CREATE INDEX IF NOT EXISTS idx_note_versions_credential
+    ON note_versions(tenant, credential);
+CREATE INDEX IF NOT EXISTS idx_note_changes_cursor
+    ON note_changes(tenant, gen, seq);
+CREATE INDEX IF NOT EXISTS idx_drafts_tenant ON draft_submissions(tenant, draft_id);
 """
 
 

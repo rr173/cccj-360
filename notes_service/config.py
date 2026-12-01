@@ -34,6 +34,13 @@ class Settings:
     default_tenant_quota_bytes: int = 100 * 1024 * 1024
     # How long an issued upload credential stays usable.
     upload_ttl_seconds: float = 900.0
+    # Per-active-workspace retention of the offline-sync change log.  Only the
+    # most recent ``sync_change_retention`` change rows of a current generation
+    # are kept; a client whose cursor points past the retained horizon is told
+    # to re-run a full sync.  Version credentials themselves are never pruned.
+    sync_change_retention: int = 1000
+    # Maximum number of change rows delivered in one changes page.
+    sync_page_limit: int = 200
 
     def __post_init__(self):
         self.data_dir = Path(self.data_dir).resolve()
@@ -50,6 +57,8 @@ class Settings:
                 os.environ.get("NOTES_TENANT_QUOTA_BYTES", str(100 * 1024 * 1024))
             ),
             upload_ttl_seconds=float(os.environ.get("NOTES_UPLOAD_TTL_SECONDS", "900")),
+            sync_change_retention=max(1, int(os.environ.get("NOTES_SYNC_CHANGE_RETENTION", "1000"))),
+            sync_page_limit=max(1, int(os.environ.get("NOTES_SYNC_PAGE_LIMIT", "200"))),
         )
 
     @property

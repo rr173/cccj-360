@@ -49,6 +49,7 @@ from . import workspace as wsmod
 from .attachments import AttachmentError, AttachmentManager
 from .config import Settings, validate_tenant
 from .schema import Database
+from .sync import SyncError, SyncManager
 
 
 class ApiError(Exception):
@@ -98,6 +99,7 @@ class Engine:
         self.s = settings
         self.db = Database(settings.state_db)
         self.attachments = AttachmentManager(settings, self.db)
+        self.sync = SyncManager(settings, self.db)
         self.boot_id = "unregistered"
 
     # ------------------------------------------------------------------ setup
@@ -662,17 +664,20 @@ class Engine:
                     conn, adm.tenant, adm.gen, note_id, attachments
                 )
             atts = self._attachments_in_txn(conn, adm.tenant, adm.gen, note_id)
-            return {
-                "created": True,
-                "note": {
-                    "note_id": note_id,
-                    "title": title,
-                    "body": body,
-                    "version": 1,
-                    "updated_at": now,
-                    "attachments": atts,
-                },
+            note = {
+                "note_id": note_id,
+                "title": title,
+                "body": body,
+                "version": 1,
+                "updated_at": now,
             }
+            # The version credential and the change-log row commit in the same
+            # fenced transaction as the note itself.
+            note["credential"] = self.sync.record_write(
+                conn, tenant=adm.tenant, gen=adm.gen, note=note, origin="api"
+            )
+            note["attachments"] = atts
+            return {"created": True, "note": note}
 
         result, status, replayed = self._fenced_apply(adm, apply)
         result.pop("created", None)
@@ -714,16 +719,18 @@ class Engine:
                 conn, adm.tenant, adm.gen, note_id, attachments
             )
             atts = self._attachments_in_txn(conn, adm.tenant, adm.gen, note_id)
-            return {
-                "note": {
-                    "note_id": note_id,
-                    "title": new_title,
-                    "body": new_body,
-                    "version": int(row["version"]) + 1,
-                    "updated_at": now,
-                    "attachments": atts,
-                }
+            note = {
+                "note_id": note_id,
+                "title": new_title,
+                "body": new_body,
+                "version": int(row["version"]) + 1,
+                "updated_at": now,
             }
+            note["credential"] = self.sync.record_write(
+                conn, tenant=adm.tenant, gen=adm.gen, note=note, origin="api"
+            )
+            note["attachments"] = atts
+            return {"note": note}
 
         return self._fenced_apply(adm, apply)
 

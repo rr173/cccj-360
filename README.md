@@ -20,6 +20,11 @@ python3 -m notes_service --port 8000 --data-dir ./data --debug
 python3 -m notes_service --port 8000 --data-dir ./data \
     --tenant-quota-bytes 104857600 --upload-ttl-seconds 900
 
+# configure how many change-log rows each active workspace keeps and the
+# maximum page size of the offline-sync changes feed
+python3 -m notes_service --port 8000 --data-dir ./data \
+    --sync-change-retention 5000 --sync-page-limit 200
+
 # or with several workers (routing is read from SQLite on every request)
 python3 -m notes_service --port 8000 --data-dir ./data --debug --workers 3
 
@@ -31,6 +36,9 @@ python3 demo/run_demo.py
 
 # run the real-files demo of uploads, quota races and snapshot retention
 python3 demo/run_attachment_demo.py
+
+# run the real-files demo of the offline sync / draft merge / resync flow
+python3 demo/run_sync_demo.py
 ```
 
 ## Layout on disk
@@ -40,7 +48,9 @@ data/
   state.db                     control DB: tenants, workspaces, snapshots,
                                restores, request_log, pause_points, boots,
                                uploads, blobs, note/snapshot attachments,
-                               download pins, tenant_limits
+                               download pins, tenant_limits, and the offline
+                               sync tables note_versions, note_changes,
+                               draft_submissions
   tenants/<tenant>/
     ws-1.db                    workspace generation 1 (a complete notes DB)
     ws-2.db                    workspace generation 2 (e.g. a restored one)
@@ -188,7 +198,9 @@ GET  /v1/tenants/{t}/notes                 list
 GET  /v1/tenants/{t}                       tenant status + workspaces + quota
 ```
 
-Successful responses carry `x-workspace-gen` and `x-request-id`. Write
+Successful write responses carry the new `version` together with its
+`credential` (the opaque base token used by offline drafts; see *Offline
+sync*). Successful responses carry `x-workspace-gen` and `x-request-id`. Write
 conflicts return `409 version_conflict` with `current_version`.
 
 ## Attachments and per-tenant quota
@@ -286,6 +298,112 @@ are swept (the client re-sends within the credential TTL), completed blobs stay
 downloadable, stale download pins are released, and garbage blob files with no
 database row are removed.
 
+## Offline sync
+
+Devices can edit note titles/bodies while offline and reconcile later. The
+ordinary note endpoints keep their existing optimistic `version` checks;
+attachments stay on their existing upload/association endpoints and are not
+part of offline drafts. Three endpoints back the feature:
+
+```
+GET  /v1/tenants/{t}/sync/full
+       -> {workspace_gen, cursor, page_limit,
+            notes: [{note_id, title, body, version, credential, ...}]}
+GET  /v1/tenants/{t}/sync/changes?cursor=<token>[&limit=<n>]
+       -> {workspace_gen, changes: [{note_id, title, body, version,
+                                     credential, origin}],
+            next_cursor, has_more}
+POST /v1/tenants/{t}/sync/drafts
+       {draft_id, note_id, base_version, credential, title?, body?}
+       -> {status: applied|no_change|conflict, ...}
+```
+
+### Data model (all in the control DB, durable across restarts)
+
+* **`note_versions`** — one row per text version ever issued for a note in a
+  workspace generation, each with an opaque `credential`. A credential proves
+  that an offline edit started from a real
+  `(tenant, gen, note_id, version)` text. These rows are **never pruned**, so a
+  credential stays verifiable even after its change record is gone, and after
+  any restart. The ordinary create/update responses now also carry the new
+  version's `credential`.
+* **`note_changes`** — an append-only per-generation log. Every write that
+  produced a text version appends one row with a monotonically increasing
+  per-`(tenant, gen)` `seq`, the full post-write title/body, and
+  `origin: "api"` or `"draft"`. Replaying the log therefore returns each
+  write's content *as it was at that write*, even when the note is edited again
+  afterwards. Only the most recent configured number of rows per **active
+  workspace** is retained (`--sync-change-retention`, default 1000; env
+  `NOTES_SYNC_CHANGE_RETENTION`).
+* **`draft_submissions`** — the durable idempotency record keyed by
+  `(tenant, draft_id)`, holding the first terminal outcome and a hash of the
+  submitted content.
+
+Cursors are opaque base64 tokens naming `(generation, seq)`. A page is served
+by a primary-key range scan (`WHERE tenant=? AND gen=? AND seq>? ... LIMIT`),
+so pulling a page never traverses the whole workspace, and `next_cursor` can
+only move past rows that were actually delivered.
+
+### Device workflow
+
+1. **First sync / resync.** Call `GET .../sync/full`. Store every note
+   together with its `version` and `credential` (the "base" for offline edits),
+   and persist the returned `cursor`. The cursor's watermark corresponds
+   exactly to the snapshot's content.
+2. **Catch up.** Repeatedly call `GET .../sync/changes?cursor=<cursor>`,
+   persisting each page's `next_cursor`, until `has_more` is false. Each change
+   row is the full post-write note state; update local storage and adopt its
+   `credential` as the new base for that version.
+3. **Edit offline.** Edit the title/body of a previously read note locally,
+   remembering the base `(note_id, base_version, credential)` you started from.
+4. **Submit the draft.** On reconnect, `POST .../sync/drafts` with a
+   client-generated `draft_id`, the base triple, and the changed field(s). The
+   service three-way merges each field against **base / current / draft**:
+   * field omitted from the draft → the current value is kept;
+   * current still equals base → the draft value is applied;
+   * current already equals the draft value → the field is treated as already
+     merged (no change);
+   * otherwise → a conflict. All conflicting fields and their current values
+     are returned with `409 status:"conflict"`, and **the whole draft is
+       rejected** (nothing is written).
+
+   A draft that changes no text returns `200 status:"no_change"` and produces
+   **no new version and no change row**; only a draft that actually changes text
+   increments the version and appends an `origin:"draft"` change row (which is
+   then pullable by every other device, exactly like an API write).
+5. **Idempotent retries.** Re-sending the same `draft_id` with identical
+   content returns the first stored outcome — applied, no-op, *or conflict* —
+   even after a restart or a workspace switch. The same `draft_id` with
+   different content is always rejected with `409 draft_id_conflict`.
+   Invalid/unknown credentials fail with `409 invalid_credential`, and that
+   rejection is itself stored and replayed for that draft id.
+
+### Trimmed history and workspace restore
+
+* If change rows before a cursor have been pruned (or the cursor names an older
+  workspace generation after an admin-confirmed restore/switch), the changes
+  endpoint answers `409 resync_required` (with `current_gen`). The device
+  restarts from step 1 (`sync/full`).
+* Version credentials are generation-scoped but never pruned: a credential from
+  trimmed history still verifies for draft submission as long as the workspace
+  generation it belongs to is still the current one.
+* After a restore switches the tenant to a new generation, an **unprocessed**
+  draft whose credential belongs to the old generation cannot write into the
+  restored workspace — even when both generations contain the same note id and
+  version numbers — it fails with `resync_required`/`invalid_credential`. An
+  **already processed** draft still replays its original stored outcome without
+  touching the new workspace.
+
+### Durability and concurrency
+
+The note write, its `note_versions` row, its `note_changes` row and the
+`request_log` update commit in the existing single fenced SQLite transaction
+(control DB + ATTACHed workspace DB, rollback-journal mode), so an
+acknowledged write, a pullable change and a replayable draft outcome are always
+the same set of facts before and after a crash, and concurrent writers
+serialize on the write lock. Draft merging uses the same fence, so a draft
+admitted on one generation is rejected rather than landing late in a newer one.
+
 ## Test map
 
 - `tests/test_basic.py` — CRUD, optimistic versions, tenant isolation, replay.
@@ -307,5 +425,17 @@ database row are removed.
   **parallel quota grabbing that never exceeds the limit**; slow upload not
   blocking note traffic; **interrupted upload retry and crash/restart
   durability**; tenant isolation; quota override and seed file.
+- `tests/test_sync.py` — full-sync snapshot and matching cursor; change-log
+  paging in commit order with post-write content preserved per row; clean
+  three-way merges keeping unrelated online edits; conflicts listing fields and
+  writing nothing; already-merged and no-op drafts producing no version; draft
+  idempotency (replay of applied/no-op/conflict/validation results, same-id
+  different-content rejection); tenant/workspace/note-scoped credentials;
+  change-retention pruning forcing `resync_required` while credentials stay
+  verifiable; resync and old-draft rejection after a restore switch; processed
+  drafts replaying their original outcome post-switch; restart durability of
+  cursors, credentials and drafts; concurrent mixed workloads and identical
+  draft ids collapsing to one outcome; an in-flight draft fenced out by a
+  switch.
 - `demo/run_demo.py` — real-files walkthrough of the four scenarios, printing
   the actual workspace files and DB rows at each step.

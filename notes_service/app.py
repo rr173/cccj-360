@@ -14,6 +14,7 @@ from . import lifecycle, pause
 from .attachments import AttachmentError
 from .config import NOTE_ID_RE, REQUEST_ID_RE, SHA256_RE, UPLOAD_ID_RE, Settings, validate_tenant
 from .engine import Admission, ApiError, Engine
+from .sync import SyncError
 
 TENANT = "tenant"
 
@@ -178,6 +179,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         body["error"].update(exc.extra)
         return JSONResponse(body, status_code=exc.status)
 
+    @app.exception_handler(SyncError)
+    async def sync_error_handler(request: Request, exc: SyncError):
+        body = {"error": {"code": exc.code, "message": exc.message}}
+        body["error"].update(exc.extra)
+        return JSONResponse(body, status_code=exc.status)
+
     # ------------------------------------------------------------------ notes
     @app.post("/v1/tenants/{tenant}/notes")
     async def create_note(request: Request):
@@ -304,6 +311,109 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         result, replayed = await asyncio.to_thread(engine.list_notes_read, adm)
         return JSONResponse(
             _with_meta(result, adm, replayed), headers=_routing_headers(adm)
+        )
+
+    # ----------------------------------------------------------- offline sync
+    @app.get("/v1/tenants/{tenant}/sync/full")
+    async def sync_full(request: Request):
+        """First sync / resync: every note of the current workspace with its
+        current version credential, plus the cursor matching this snapshot."""
+        tenant = _tenant_from(request)
+        rid = _request_id(request)
+        engine.sync_tenant(tenant)
+        adm = await asyncio.to_thread(engine.admit, tenant, "sync_full", rid, "read")
+        result, replayed = await asyncio.to_thread(engine.sync.full_sync, adm)
+        return JSONResponse(_with_meta(result, adm, replayed), headers=_routing_headers(adm))
+
+    @app.get("/v1/tenants/{tenant}/sync/changes")
+    async def sync_changes(request: Request):
+        """One page of change-log rows strictly after ``?cursor=``.
+
+        A cursor that has missed pruned history (or belongs to an old workspace
+        generation) fails with ``409 resync_required`` so the client restarts
+        from a full sync.
+        """
+        tenant = _tenant_from(request)
+        rid = _request_id(request)
+        cursor = request.query_params.get("cursor")
+        if not cursor:
+            raise ApiError(
+                400,
+                "missing_cursor",
+                "a cursor from a full sync (or the previous changes page) is required",
+            )
+        limit = request.query_params.get("limit")
+        page_limit = None
+        if limit is not None:
+            try:
+                page_limit = int(limit)
+            except ValueError:
+                raise ApiError(400, "invalid_limit", "limit must be an integer")
+            if page_limit < 1:
+                raise ApiError(400, "invalid_limit", "limit must be a positive integer")
+        engine.sync_tenant(tenant)
+        adm = await asyncio.to_thread(engine.admit, tenant, "sync_changes", rid, "read")
+        result, replayed = await asyncio.to_thread(
+            engine.sync.fetch_changes, adm, cursor, page_limit
+        )
+        return JSONResponse(_with_meta(result, adm, replayed), headers=_routing_headers(adm))
+
+    @app.post("/v1/tenants/{tenant}/sync/drafts")
+    async def submit_draft(request: Request):
+        """Merge one offline draft against its base/current/draft values."""
+        tenant = _tenant_from(request)
+        rid = _request_id(request)
+        body = await _read_json(request)
+        _body_fields(
+            body,
+            {"draft_id", "note_id", "base_version", "credential", "title", "body"},
+        )
+        draft_id = body.get("draft_id")
+        if not isinstance(draft_id, str) or not NOTE_ID_RE.match(draft_id):
+            raise ApiError(400, "invalid_draft_id", "draft_id is malformed")
+        note_id = body.get("note_id")
+        if not isinstance(note_id, str) or not NOTE_ID_RE.match(note_id):
+            raise ApiError(400, "invalid_note_id", "note_id is malformed")
+        base_version = body.get("base_version")
+        if (
+            isinstance(base_version, bool)
+            or not isinstance(base_version, int)
+            or base_version < 1
+        ):
+            raise ApiError(400, "invalid_base_version", "base_version must be a positive integer")
+        credential = body.get("credential")
+        if not isinstance(credential, str) or not credential:
+            raise ApiError(400, "invalid_credential", "credential is required")
+        title = body.get("title")
+        text = body.get("body")
+        if title is not None and not isinstance(title, str):
+            raise ApiError(400, "invalid_body", "title must be a string")
+        if text is not None and not isinstance(text, str):
+            raise ApiError(400, "invalid_body", "body must be a string")
+        if title is None and text is None:
+            raise ApiError(400, "missing_fields", "a draft must provide title and/or body")
+        fields: dict = {}
+        if title is not None:
+            fields["title"] = title
+        if text is not None:
+            fields["body"] = text
+        engine.sync_tenant(tenant)
+        adm = await asyncio.to_thread(engine.admit, tenant, "submit_draft", rid, "write")
+        token = _maybe_pause(engine, request, "after_admission", adm)
+        await _run_gate(engine, token)
+        result, status, replayed = await asyncio.to_thread(
+            engine.sync.submit_draft,
+            adm,
+            draft_id=draft_id,
+            note_id=note_id,
+            base_version=base_version,
+            credential=credential,
+            fields=fields,
+        )
+        return JSONResponse(
+            _with_meta(result, adm, replayed),
+            status_code=status,
+            headers=_routing_headers(adm),
         )
 
     # -------------------------------------------------------------- snapshots

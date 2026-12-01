@@ -25,6 +25,18 @@ def main() -> None:
         default=None,
         help="validity window of issued upload credentials (env NOTES_UPLOAD_TTL_SECONDS)",
     )
+    parser.add_argument(
+        "--sync-change-retention",
+        type=int,
+        default=None,
+        help="number of change-log rows retained per active workspace (env NOTES_SYNC_CHANGE_RETENTION)",
+    )
+    parser.add_argument(
+        "--sync-page-limit",
+        type=int,
+        default=None,
+        help="maximum number of changes delivered per sync page (env NOTES_SYNC_PAGE_LIMIT)",
+    )
     args = parser.parse_args()
 
     os.environ["NOTES_DATA_DIR"] = str(args.data_dir)
@@ -33,6 +45,10 @@ def main() -> None:
         os.environ["NOTES_TENANT_QUOTA_BYTES"] = str(args.tenant_quota_bytes)
     if args.upload_ttl_seconds is not None:
         os.environ["NOTES_UPLOAD_TTL_SECONDS"] = str(args.upload_ttl_seconds)
+    if args.sync_change_retention is not None:
+        os.environ["NOTES_SYNC_CHANGE_RETENTION"] = str(args.sync_change_retention)
+    if args.sync_page_limit is not None:
+        os.environ["NOTES_SYNC_PAGE_LIMIT"] = str(args.sync_page_limit)
 
     import uvicorn
 
