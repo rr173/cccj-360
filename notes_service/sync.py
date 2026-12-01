@@ -32,7 +32,6 @@ already-processed draft still replays its original stored outcome.
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import json
 import sqlite3
@@ -41,6 +40,7 @@ import uuid
 
 from .config import NOTE_ID_RE, Settings
 from .schema import Database
+from .sharing import SharingError
 
 
 class SyncError(Exception):
@@ -61,24 +61,8 @@ def new_credential() -> str:
     return "ver-" + uuid.uuid4().hex
 
 
-# --------------------------------------------------------------------- cursors
-def encode_cursor(gen: int, seq: int) -> str:
-    raw = json.dumps({"g": int(gen), "s": int(seq)}, sort_keys=True).encode()
-    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
-
-
-def decode_cursor(token: str) -> tuple[int, int]:
-    try:
-        padded = token + "=" * (-len(token) % 4)
-        raw = base64.urlsafe_b64decode(padded.encode())
-        data = json.loads(raw.decode())
-        gen = int(data["g"])
-        seq = int(data["s"])
-    except (ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
-        raise SyncError(400, "invalid_cursor", "cursor is malformed; start from a full sync") from exc
-    if gen < 1 or seq < 0:
-        raise SyncError(400, "invalid_cursor", "cursor is malformed; start from a full sync")
-    return gen, seq
+# Cursor encoding/decoding lives in sharing.py: cursors are per-(tenant, user)
+# and carry the member's grant epoch, so the sharing manager owns the format.
 
 
 def content_hash(note_id: str, base_version: int, credential: str, fields: dict) -> str:
@@ -104,6 +88,9 @@ class SyncManager:
     def __init__(self, settings: Settings, db: Database):
         self.s = settings
         self.db = db
+        # Set by the Engine once both managers exist; sharing is used for
+        # per-user cursors, visibility and credential-claim enforcement.
+        self.sharing = None
 
     # ----------------------------------------------------------- write hooks
     def record_write(
@@ -226,11 +213,13 @@ class SyncManager:
 
     # ------------------------------------------------------------- full sync
     def full_sync(self, adm) -> tuple[dict, bool]:
-        """Return every note of the current workspace plus a matching cursor.
+        """Return every note the caller may see plus a matching per-user cursor.
 
-        The read, the credential backfill and the generation fence happen in
-        one transaction, so the cursor's watermark always corresponds exactly
-        to the content delivered in the notes array.
+        The read, the credential backfill, the credential claims and the
+        generation fence happen in one transaction, so the cursor's watermark
+        always corresponds exactly to the content delivered in the notes array.
+        The full sync re-establishes the member's sync position, so it also
+        issues a fresh cursor after a permission change invalidated the old one.
         """
         conn = self.db.connect()
         try:
@@ -267,16 +256,42 @@ class SyncManager:
             except sqlite3.Error as exc:
                 conn.execute("ROLLBACK")
                 raise SyncError(503, "workspace_unavailable", "could not read workspace") from exc
+            # Member full syncs deliver only currently visible notes; the owner
+            # sees the whole workspace.
+            visible = self.sharing.visible_note_ids(conn, adm.tenant, adm.actor_id)
+            if visible is not None:
+                note_rows = [r for r in note_rows if r["note_id"] in visible]
             notes = [
                 self._note_with_credential(conn, adm.tenant, adm.gen, r) for r in note_rows
             ]
+            # Every delivered credential becomes a claim valid for the member's
+            # current continuous grant; the owner's drafts are identity-based.
+            if visible is not None:
+                for n in notes:
+                    self.sharing.claim_credential(
+                        conn,
+                        tenant=adm.tenant,
+                        user_id=adm.actor_id,
+                        gen=adm.gen,
+                        note_id=n["note_id"],
+                        credential=n["credential"],
+                    )
             watermark = conn.execute(
                 "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM note_changes WHERE tenant=? AND gen=?",
                 (adm.tenant, adm.gen),
             ).fetchone()["max_seq"]
+            epoch = self.sharing.current_epoch(conn, adm.tenant, adm.actor_id)
+            cursor = self.sharing.store_cursor(
+                conn,
+                tenant=adm.tenant,
+                user_id=adm.actor_id,
+                gen=adm.gen,
+                seq=int(watermark),
+                grant_epoch=epoch,
+            )
             result = {
                 "workspace_gen": adm.gen,
-                "cursor": encode_cursor(adm.gen, int(watermark)),
+                "cursor": cursor,
                 "page_limit": int(self.s.sync_page_limit),
                 "notes": notes,
             }
@@ -300,8 +315,13 @@ class SyncManager:
 
     # --------------------------------------------------------- change paging
     def fetch_changes(self, adm, cursor_token: str, page_limit: int | None = None) -> tuple[dict, bool]:
-        """Deliver one page of changes strictly after the cursor's position."""
-        cursor_gen, after_seq = decode_cursor(cursor_token)
+        """Deliver one page of changes strictly after the cursor's position.
+
+        The page is filtered to the caller's current visibility.  The durable
+        watermark still advances over the underlying log (including changes the
+        member cannot see), so a change that becomes visible is never skipped
+        and pages stay bounded by the configured limit.
+        """
         conn = self.db.connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
@@ -329,6 +349,17 @@ class SyncManager:
                     admitted_gen=adm.gen,
                     current_gen=current,
                 )
+            # Token binding + durable row + epoch continuity.  Any grant change
+            # for this member deleted the row -> resync_required.
+            try:
+                cursor = self.sharing.verify_cursor_token(
+                    conn, cursor_token, tenant=adm.tenant, user_id=adm.actor_id
+                )
+            except SharingError as exc:
+                conn.execute("ROLLBACK")
+                self._reject(adm.request_id, exc.status, exc.code)
+                raise SyncError(exc.status, exc.code, exc.message, **exc.extra) from exc
+            cursor_gen, after_seq = cursor["gen"], cursor["seq"]
             if cursor_gen != adm.gen:
                 conn.execute("ROLLBACK")
                 self._reject(adm.request_id, 409, "resync_required")
@@ -359,20 +390,40 @@ class SyncManager:
                     current_gen=adm.gen,
                 )
             limit = max(1, int(page_limit or self.s.sync_page_limit))
-            # Fetch one extra row to decide has_more without a second scan.
-            rows = conn.execute(
-                "SELECT note_id, title, body, version, credential, origin, seq "
-                "FROM note_changes WHERE tenant=? AND gen=? AND seq>? "
-                "ORDER BY seq ASC LIMIT ?",
-                (adm.tenant, adm.gen, after_seq, limit + 1),
-            ).fetchall()
-            has_more = len(rows) > limit
-            page = rows[:limit]
-            last_seq = int(page[-1]["seq"]) if page else after_seq
+            # Walk the log in commit order and deliver only currently visible
+            # changes, while the watermark advances over every row encountered.
+            visible = self.sharing.visible_note_ids(conn, adm.tenant, adm.actor_id)
+            page: list[dict] = []
+            last_seq = after_seq
+            has_more = False
+            if max_seq > after_seq:
+                scan_rows = conn.execute(
+                    "SELECT note_id, title, body, version, credential, origin, seq "
+                    "FROM note_changes WHERE tenant=? AND gen=? AND seq>? "
+                    "ORDER BY seq ASC",
+                    (adm.tenant, adm.gen, after_seq),
+                ).fetchall()
+                for r in scan_rows:
+                    last_seq = int(r["seq"])
+                    if visible is None or r["note_id"] in visible:
+                        page.append(self._change_view(r))
+                        if len(page) == limit:
+                            has_more = last_seq < max_seq
+                            break
+                else:
+                    last_seq = max_seq
+            next_cursor = self.sharing.store_cursor(
+                conn,
+                tenant=adm.tenant,
+                user_id=adm.actor_id,
+                gen=adm.gen,
+                seq=last_seq,
+                grant_epoch=cursor["grant_epoch"],
+            )
             result = {
                 "workspace_gen": adm.gen,
-                "changes": [self._change_view(r) for r in page],
-                "next_cursor": encode_cursor(adm.gen, last_seq),
+                "changes": page,
+                "next_cursor": next_cursor,
                 "has_more": has_more,
             }
             conn.execute(
@@ -433,14 +484,22 @@ class SyncManager:
         try:
             conn.execute("BEGIN IMMEDIATE")
             # Idempotency first: a processed draft id always returns its first
-            # outcome, even after a workspace switch or a restart.
+            # outcome, even after a workspace switch or a restart.  Only the
+            # original submitter may replay it, and a replay never writes.
             prior = conn.execute(
-                "SELECT content_hash, result_json, http_status FROM draft_submissions "
-                "WHERE tenant=? AND draft_id=?",
+                "SELECT content_hash, result_json, http_status, submitter_id "
+                "FROM draft_submissions WHERE tenant=? AND draft_id=?",
                 (adm.tenant, draft_id),
             ).fetchone()
             if prior is not None:
                 conn.execute("ROLLBACK")
+                if prior["submitter_id"] is not None and prior["submitter_id"] != adm.actor_id:
+                    raise SyncError(
+                        403,
+                        "draft_submitter_only",
+                        "this draft id belongs to another caller",
+                        draft_id=draft_id,
+                    )
                 if prior["content_hash"] != digest:
                     raise SyncError(
                         409,
@@ -479,11 +538,32 @@ class SyncManager:
                     current_gen=current_gen,
                 )
 
+            # A brand-new draft (not a replay) needs current editor permission.
+            # The owner is implicitly an editor; a revoked/reader member is
+            # rejected here, inside the same transaction that would have written.
+            owner = self.sharing.owner_of(conn, adm.tenant)
+            if adm.actor_id != owner:
+                grant = self.sharing.current_grant(conn, adm.tenant, adm.actor_id, note_id)
+                if grant is None:
+                    conn.execute("ROLLBACK")
+                    self._reject(adm.request_id, 403, "access_denied")
+                    raise SyncError(
+                        403, "access_denied", "the caller has no access to this note"
+                    )
+                if str(grant["role"]) != "editor":
+                    conn.execute("ROLLBACK")
+                    self._reject(adm.request_id, 403, "editor_required")
+                    raise SyncError(
+                        403,
+                        "editor_required",
+                        "the caller only holds reader access to this note",
+                    )
+
             def store_terminal(status: str, result: dict, http_status: int) -> None:
                 conn.execute(
                     "INSERT INTO draft_submissions(tenant, draft_id, note_id, base_gen, base_version, "
-                    "credential, content_hash, status, result_json, http_status, created_at) "
-                    "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    "credential, content_hash, status, result_json, http_status, submitter_id, created_at) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                     (
                         adm.tenant,
                         draft_id,
@@ -495,6 +575,7 @@ class SyncManager:
                         status,
                         json.dumps(result, sort_keys=True),
                         http_status,
+                        adm.actor_id,
                         _now(),
                     ),
                 )
@@ -560,6 +641,24 @@ class SyncManager:
         store_terminal,
     ) -> tuple[dict, int]:
         tenant, gen = adm.tenant, adm.gen
+        # The first submission of a draft requires current editor permission.
+        # Members additionally need to have claimed the credential during their
+        # current continuous grant: any permission change bumps the grant epoch
+        # and forces them to re-sync and re-claim.  The owner's drafts are
+        # identity-based and keep the original credential verification.
+        owner = self.sharing.owner_of(conn, tenant)
+        is_owner = adm.actor_id == owner
+        if not is_owner:
+            try:
+                self.sharing.require_credential_claim(
+                    conn,
+                    tenant=tenant,
+                    user_id=adm.actor_id,
+                    note_id=note_id,
+                    credential=credential,
+                )
+            except SharingError as exc:
+                raise SyncError(exc.status, exc.code, exc.message, **exc.extra) from exc
         # The credential must name a text version actually issued for *this*
         # tenant, workspace generation and note.  Rows survive change-log
         # pruning and restarts, so old credentials remain verifiable.

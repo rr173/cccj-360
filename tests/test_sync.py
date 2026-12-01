@@ -83,12 +83,6 @@ def _drain(c, cursor, tenant="acme"):
         assert guard < 1000
 
 
-def _cursor(gen, seq):
-    return __import__("base64").urlsafe_b64encode(
-        json.dumps({"g": gen, "s": seq}).encode()
-    ).decode().rstrip("=")
-
-
 # ------------------------------------------------------------- full snapshot
 def test_full_sync_returns_notes_and_matching_cursor(sync_server):
     c = sync_server.client()
@@ -485,9 +479,23 @@ def test_pruned_history_forces_full_resync_but_credentials_still_work(tiny_reten
     r = c.get("/v1/tenants/acme/sync/changes", params={"cursor": full1["cursor"]})
     assert r.status_code == 200 and r.json()["changes"] == []
 
-    # only the last 3 change rows are retained per workspace
-    all_rows, _ = _drain(c, _cursor(1, 0))
-    assert len(all_rows) == 3  # retention enforced
+    # only the last 3 change rows are retained per workspace.  Cursors are now
+    # bound to the (tenant, user) they were issued to, so the retained horizon is
+    # checked against the control DB instead of a hand-built token; a real
+    # full-sync cursor still drains exactly the retained rows.
+    import os
+    import sqlite3
+
+    conn = sqlite3.connect(os.path.join(srv.data_dir, "state.db"))
+    try:
+        retained = conn.execute(
+            "SELECT seq FROM note_changes WHERE tenant='acme' AND gen=1 ORDER BY seq"
+        ).fetchall()
+    finally:
+        conn.close()
+    assert len(retained) == 3
+    rows, _ = _drain(c, full1["cursor"])
+    assert rows == []  # the fresh cursor already sits at the retained watermark
 
     # even though the change row is gone, the v1 *credential* still verifies:
     # an old offline draft based on it merges against the current note.
@@ -681,7 +689,7 @@ def test_concurrent_drafts_and_writes_are_serialized_consistently(sync_server):
     cred = next(n for n in full["notes"] if n["note_id"] == "counter")["credential"]
 
     def online_write(i):
-        with httpx.Client(base_url=srv.base, timeout=30) as cc:
+        with srv.client() as cc:
             r = cc.get("/v1/tenants/acme/notes/counter")
             ver = r.json()["note"]["version"]
             return cc.put(
@@ -690,7 +698,7 @@ def test_concurrent_drafts_and_writes_are_serialized_consistently(sync_server):
             )
 
     def offline_draft(i):
-        with httpx.Client(base_url=srv.base, timeout=30) as cc:
+        with srv.client() as cc:
             return cc.post(
                 "/v1/tenants/acme/sync/drafts",
                 json={
@@ -817,7 +825,7 @@ def test_concurrent_identical_draft_ids_share_one_outcome(sync_server):
     }
 
     def send():
-        with httpx.Client(base_url=srv.base, timeout=30) as cc:
+        with srv.client() as cc:
             return cc.post("/v1/tenants/acme/sync/drafts", json=payload)
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:

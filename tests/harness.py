@@ -27,15 +27,38 @@ def free_port() -> int:
 
 
 class Server:
-    def __init__(self, data_dir: str, debug: bool = True, port: int | None = None, extra_env: dict | None = None):
+    # The service trusts X-User-ID from the gateway.  Tests run as this user by
+    # default; the deployment owner file below makes them the tenant owner.
+    OWNER = "owner-1"
+
+    # Every tenant used anywhere in the test suite/demos gets the same owner.
+    TENANT_OWNERS = {
+        "acme": OWNER,
+        "alice": OWNER,
+        "alpha": OWNER,
+        "beta": OWNER,
+        "bob": OWNER,
+        "seeded": OWNER,
+    }
+
+    def __init__(self, data_dir: str, debug: bool = True, port: int | None = None,
+                 extra_env: dict | None = None, tenant_owners: dict | None = None):
         self.data_dir = data_dir
         self.port = port or free_port()
         self.debug = debug
         self.extra_env = extra_env or {}
+        # Tests that need a custom (including empty) deployment owner mapping
+        # pass it explicitly; the default covers every tenant used in the suite.
+        self.tenant_owners = self.TENANT_OWNERS if tenant_owners is None else tenant_owners
         self.proc: subprocess.Popen | None = None
         self.base = f"http://127.0.0.1:{self.port}"
 
     def start(self, wait: bool = True) -> "Server":
+        # Deployment configuration: per-tenant owners.  Read by every server
+        # process (including multi-worker runs) from the data directory.
+        os.makedirs(self.data_dir, exist_ok=True)
+        with open(os.path.join(self.data_dir, "tenant_owners.json"), "w", encoding="utf-8") as f:
+            json.dump(self.tenant_owners, f)
         env = dict(os.environ)
         env["NOTES_DATA_DIR"] = self.data_dir
         env["NOTES_DEBUG"] = "1" if self.debug else "0"
@@ -104,8 +127,13 @@ class Server:
     def kill(self) -> None:
         self.stop(kill=True)
 
-    def client(self) -> httpx.Client:
-        return httpx.Client(base_url=self.base, timeout=30.0)
+    def client(self, user: str | None = OWNER) -> httpx.Client:
+        """An HTTP client that presents ``X-User-ID`` like the trusted gateway.
+
+        ``user=None`` sends no identity header at all (for 401 testing).
+        """
+        headers = {} if user is None else {"X-User-ID": user}
+        return httpx.Client(base_url=self.base, timeout=30.0, headers=headers)
 
     # debug control
     def pauses(self) -> list[dict]:

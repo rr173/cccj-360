@@ -854,22 +854,33 @@ class AttachmentManager:
         return restored
 
     # --------------------------------------------------------------- downloads
-    def open_download(self, tenant: str, note_id: str, attachment_id: str) -> dict:
+    def open_download(self, tenant: str, note_id: str, attachment_id: str,
+                      actor_id: str | None = None) -> dict:
         """Pin the blob through a *current* note association and return the path.
 
         The association lookup, blob check and download-pin insert are one
         transaction so a concurrent reclaim can never unlink the file between
-        the check and the first byte.
+        the check and the first byte.  When ``actor_id`` is given the member
+        must currently be able to read this note (owner or a grant holder);
+        the check commits before any byte is sent, so a revocation that lands
+        first makes the download fail instead of leaking content.
         """
         conn = self.db.connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
             trow = conn.execute(
-                "SELECT current_gen FROM tenants WHERE tenant=?", (tenant,)
+                "SELECT current_gen, owner_id FROM tenants WHERE tenant=?", (tenant,)
             ).fetchone()
             if trow is None:
                 conn.execute("ROLLBACK")
                 raise AttachmentError(404, "tenant_not_found", "tenant does not exist")
+            if not trow["owner_id"]:
+                conn.execute("ROLLBACK")
+                raise AttachmentError(
+                    403,
+                    "tenant_owner_not_configured",
+                    "the tenant has no configured owner; its resources are not accessible",
+                )
             gen = int(trow["current_gen"])
             row = conn.execute(
                 "SELECT * FROM note_attachments WHERE tenant=? AND gen=? AND note_id=? AND attachment_id=?",
@@ -881,6 +892,16 @@ class AttachmentManager:
                     404, "attachment_not_found",
                     "the current note has no such attachment; downloads must go through a live association",
                 )
+            if actor_id is not None and actor_id != trow["owner_id"]:
+                grant = conn.execute(
+                    "SELECT 1 FROM note_grants WHERE tenant=? AND note_id=? AND user_id=? LIMIT 1",
+                    (tenant, note_id, actor_id),
+                ).fetchone()
+                if grant is None:
+                    conn.execute("ROLLBACK")
+                    raise AttachmentError(
+                        403, "access_denied", "the caller cannot read this note's attachments"
+                    )
             blob = conn.execute(
                 "SELECT status FROM blobs WHERE tenant=? AND sha256=?",
                 (tenant, row["sha256"]),

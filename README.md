@@ -39,18 +39,127 @@ python3 demo/run_attachment_demo.py
 
 # run the real-files demo of the offline sync / draft merge / resync flow
 python3 demo/run_sync_demo.py
+
+# run the real-files demo of owner/reader/editor sharing, cursors and restores
+python3 demo/run_sharing_demo.py
 ```
+
+## Identity and per-tenant owners
+
+The service is designed to run behind a **trusted entry point** that
+authenticates callers and forwards their identity in the `X-User-ID` header.
+The header is treated as authoritative; there is no login implementation in
+this service. Every tenant-scoped endpoint requires it:
+
+* a missing or malformed `X-User-ID` is rejected with `401 identity_required`
+  before any tenant resource is read;
+* each tenant has exactly one **owner**, named by deployment configuration;
+* a tenant with no configured owner serves nobody — every request to it fails
+  with `403 tenant_owner_not_configured` (the workspace may be auto-provisioned
+  but stays closed until an owner is configured).
+
+Ownership is configured with a JSON file mapping tenant id to owner user id
+(default `<data-dir>/tenant_owners.json`, override with
+`NOTES_TENANT_OWNERS_FILE`). Both forms are accepted:
+
+```json
+{ "acme": "owner-1", "beta": "owner-2" }
+```
+
+```json
+[ { "tenant": "acme", "owner": "owner-1" } ]
+```
+
+The mapping is re-applied on every startup and on every tenant touch, so
+**existing and newly provisioned tenants follow the same rule** and ownership
+can never be influenced by request data. Change the file and restart to
+reconfigure an owner.
+
+## Member sharing
+
+The owner keeps every note private by default and can share individual notes
+by note id. A grant carries one of two roles:
+
+* **reader** — read the note, sync it, stream it, and download its currently
+  associated attachments;
+* **editor** — everything a reader can do, plus text edits through the
+  ordinary update API and the offline-draft API.
+
+Note creation, attachment uploads/association, quota, snapshots, restores,
+workspace reclamation and tenant status remain **owner-only**. The same
+visibility decision backs list, single read, streaming read and download, and
+an unauthorized response never contains note content.
+
+```
+PUT    /v1/tenants/{t}/notes/{note_id}/members/{user_id}   {role: reader|editor}
+       -> grant a role, change an existing role, or idempotently re-submit
+          the same setting (status granted | role_changed | unchanged)
+DELETE /v1/tenants/{t}/notes/{note_id}/members/{user_id}
+       -> revoke (idempotent; status revoked | absent)
+GET    /v1/tenants/{t}/notes/{note_id}/members             -> grants on one note
+GET    /v1/tenants/{t}/members                              -> all grants in the tenant
+```
+
+### Grant epochs, cursors and credential claims
+
+All sharing state is durable in the control DB. Every grant row has a
+monotonically increasing `grant_epoch`, with a per-`(tenant, user)` high-water
+mark (`grant_epochs`) that survives revocation:
+
+* re-submitting an **identical** role changes nothing — no epoch bump, the
+  member's cursor stays valid;
+* a new grant, a role change or a revoke bumps the member's epoch and deletes
+  their single `sync_cursors` row, so the next `sync/changes` call fails with
+  `409 resync_required` and the device runs a full sync;
+* a revoke followed immediately by re-granting the **same** role still starts a
+  new epoch, so the old cursor can never survive the revoke;
+* a grant change for one member never touches another member's cursor.
+
+Cursor tokens bind `(tenant, user, generation, seq, grant_epoch)` and are only
+honored for the tenant and user they were issued to. A member's full sync
+delivers only their currently readable notes. Change pages are filtered to
+current visibility while the watermark advances over the whole commit-ordered
+log (including hidden rows), so a member **never skips a not-yet-delivered
+visible change** and pages stay within the configured page limit.
+
+Version credentials obtained through read/sync are claimed per member
+(`credential_claims`) against the grant epoch in force. A member's first draft
+requires a current **editor** role and a credential claimed during their
+current continuous grant; any permission change breaks the equality and forces
+a re-sync/re-claim. The owner's drafts remain identity-based. A processed draft
+is idempotent: only the original submitter may re-send the same content, they
+get back the original result — including after their grant has been revoked —
+and a replay never performs another write.
+
+### Concurrency, restart and restore semantics
+
+* A text write and a revoke serialize on the control-DB write lock. The
+  permission check is inside the write's fenced transaction, so a later write
+  that has lost editor rights is rejected rather than applied.
+* A read or download checks visibility in the transaction that starts the
+  response/pin; a revocation landing first makes it fail. A streaming read that
+  already produced its first chunk runs to completion.
+* Grants, epochs, cursors and claims are rows in the control database and
+  remain in force across process restarts.
+* On an online workspace restore, existing grants keep applying **by note id**
+  to the restored notes; grants are never restored from the snapshot. The old
+  workspace's cursors and any unprocessed drafts stay invalid (a full sync and
+  a fresh credential claim are required on the new generation), while already
+  processed drafts still replay their stored outcome.
 
 ## Layout on disk
 
 ```
 data/
-  state.db                     control DB: tenants, workspaces, snapshots,
-                               restores, request_log, pause_points, boots,
-                               uploads, blobs, note/snapshot attachments,
-                               download pins, tenant_limits, and the offline
-                               sync tables note_versions, note_changes,
-                               draft_submissions
+  state.db                     control DB: tenants (incl. owner_id), workspaces,
+                               snapshots, restores, request_log, pause_points,
+                               boots, uploads, blobs, note/snapshot attachments,
+                               download pins, tenant_limits, the offline sync
+                               tables note_versions, note_changes,
+                               draft_submissions, and the member-sharing tables
+                               note_grants, grant_epochs, sync_cursors,
+                               credential_claims
+  tenant_owners.json           deployment config: {tenant: owner_user_id}
   tenants/<tenant>/
     ws-1.db                    workspace generation 1 (a complete notes DB)
     ws-2.db                    workspace generation 2 (e.g. a restored one)
@@ -190,12 +299,18 @@ POST /debug/pauses/release  {point}      release all at a point
 
 ## Notes API
 
+All endpoints require the gateway-verified `X-User-ID` header and are subject
+to the owner/member visibility rules described under *Member sharing*.
+
 ```
-POST /v1/tenants/{t}/notes                 {note_id?, title?, body?, attachments?}
-PUT  /v1/tenants/{t}/notes/{note_id}       {version, title?, body?, attachments?}   (optimistic)
-GET  /v1/tenants/{t}/notes/{note_id}       [?stream=1&stream_delay=..]
-GET  /v1/tenants/{t}/notes                 list
-GET  /v1/tenants/{t}                       tenant status + workspaces + quota
+POST /v1/tenants/{t}/notes                 {note_id?, title?, body?, attachments?}   (owner)
+PUT  /v1/tenants/{t}/notes/{note_id}       {version, title?, body?, attachments?}   (owner/editor, optimistic)
+GET  /v1/tenants/{t}/notes/{note_id}       [?stream=1&stream_delay=..]               (owner/reader of the note)
+GET  /v1/tenants/{t}/notes                 list                                      (only visible notes)
+PUT  /v1/tenants/{t}/notes/{note_id}/members/{user_id}  {role}                        (owner; sharing)
+DELETE /v1/tenants/{t}/notes/{note_id}/members/{user_id}                              (owner; sharing)
+GET  /v1/tenants/{t}/notes/{note_id}/members | GET /v1/tenants/{t}/members           (owner; sharing)
+GET  /v1/tenants/{t}                       tenant status + workspaces + quota        (owner)
 ```
 
 Successful write responses carry the new `version` together with its
@@ -406,6 +521,16 @@ admitted on one generation is rejected rather than landing late in a newer one.
 
 ## Test map
 
+- `tests/test_sharing.py` — identity/owner gating (missing header, unowned
+  tenant, outsider), grant/role-change/revoke idempotency and epochs, identical
+  visibility across list/single/stream/download, owner-only administration and
+  writes, per-member full sync and commit-ordered paging without skipped
+  changes, tenant/user-bound cursors, cursor invalidation on grant change and
+  on revoke-plus-identical-regrant while other members continue, draft
+  credential claims and re-claim after a permission change, submitter-only
+  processed-draft replay (also after revoke), revoke-vs-write commit ordering,
+  revoke-before-response-start vs an already-started stream, restart
+  durability, and restore semantics (grants by note id, stale cursors/drafts).
 - `tests/test_basic.py` — CRUD, optimistic versions, tenant isolation, replay.
 - `tests/test_restore_semantics.py` — edit-during-prepare, switch visibility,
   stale write rejected, committed old write retained in retired workspace,

@@ -161,7 +161,7 @@ def run():
         lock = threading.Lock()
 
         def worker(i):
-            cc = httpx.Client(base_url=srv.base, timeout=20)
+            cc = srv.client()
             payload = data(size, seed=i)
             r = cc.post(
                 f"/v1/tenants/{TENANT}/uploads",
@@ -197,7 +197,7 @@ def run():
 
         def half_send():
             # A client that stalls/disconnects after half the bytes.
-            cc = httpx.Client(base_url=srv.base, timeout=20)
+            cc = srv.client()
             try:
                 cc.put(
                     f"/v1/tenants/{TENANT}/uploads/resume-me/content",

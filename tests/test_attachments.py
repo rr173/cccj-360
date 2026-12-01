@@ -549,7 +549,7 @@ def test_concurrent_quota_race_exactly_fits(srv):
 
     def worker(i):
         data = make_data(size, seed=i)
-        cc = httpx.Client(base_url=srv.base, timeout=20)
+        cc = srv.client()
         r = declare(cc, f"race-{i}", data)
         with lock:
             outcomes.append((i, r.status_code))
@@ -585,7 +585,7 @@ def test_concurrent_identical_uploads_reserve_once(srv):
     lock = threading.Lock()
 
     def worker(i):
-        cc = httpx.Client(base_url=srv.base, timeout=20)
+        cc = srv.client()
         barrier.wait()
         r = declare(cc, f"same-{i}", data)
         with lock:

@@ -49,6 +49,7 @@ from . import workspace as wsmod
 from .attachments import AttachmentError, AttachmentManager
 from .config import Settings, validate_tenant
 from .schema import Database
+from .sharing import SharingError, SharingManager
 from .sync import SyncError, SyncManager
 
 
@@ -76,15 +77,17 @@ class WorkspaceChanged(ApiError):
 class Admission:
     """Result of admitting a request: fixed (tenant, gen, workspace path, dir)."""
 
-    __slots__ = ("tenant", "gen", "path", "request_id", "kind", "replayed")
+    __slots__ = ("tenant", "gen", "path", "request_id", "kind", "replayed", "actor_id")
 
-    def __init__(self, tenant: str, gen: int, path, request_id: str, kind: str, replayed: bool = False):
+    def __init__(self, tenant: str, gen: int, path, request_id: str, kind: str,
+                 replayed: bool = False, actor_id: str | None = None):
         self.tenant = tenant
         self.gen = gen
         self.path = path
         self.request_id = request_id
         self.kind = kind
         self.replayed = replayed
+        self.actor_id = actor_id
 
     def as_dict(self) -> dict:
         return {"tenant": self.tenant, "gen": self.gen, "request_id": self.request_id}
@@ -100,6 +103,8 @@ class Engine:
         self.db = Database(settings.state_db)
         self.attachments = AttachmentManager(settings, self.db)
         self.sync = SyncManager(settings, self.db)
+        self.sharing = SharingManager(settings, self.db)
+        self.sync.sharing = self.sharing
         self.boot_id = "unregistered"
 
     # ------------------------------------------------------------------ setup
@@ -109,6 +114,9 @@ class Engine:
         self.s.snapshots_root.mkdir(parents=True, exist_ok=True)
         self.s.attachments_root.mkdir(parents=True, exist_ok=True)
         self.db.initialize()
+        # Deployment-configured tenant owners: the same mapping is applied to
+        # existing tenants at every startup, and to new tenants on first use.
+        self.sharing.seed_all_configured_owners()
         # Deployment-time per-tenant quota seeds (data/tenant_quotas.json).
         self.attachments.seed_quotas(self.s.load_seed_quotas())
         # clean up any half-written build artifacts from a previous crash
@@ -136,18 +144,24 @@ class Engine:
 
     # ---------------------------------------------------------------- tenants
     def sync_tenant(self, tenant: str, autovivify: bool = True) -> dict:
-        """Return tenant routing row; create a fresh initial workspace if enabled."""
+        """Return tenant routing row; create a fresh initial workspace if enabled.
+
+        Also re-applies the deployment-configured owner on every call, so both
+        pre-existing and newly provisioned tenants follow the same ownership
+        rule without any request being able to influence it.
+        """
         validate_tenant(tenant)
         conn = self.db.connect()
         try:
             row = conn.execute(
-                "SELECT tenant, current_gen, current_dir, next_gen, status, created_at "
+                "SELECT tenant, current_gen, current_dir, next_gen, status, owner_id, created_at "
                 "FROM tenants WHERE tenant=?",
                 (tenant,),
             ).fetchone()
         finally:
             conn.close()
         if row is not None:
+            self.sharing.apply_configured_owner(tenant)
             return dict(row)
         if not autovivify:
             raise ApiError(404, "tenant_not_found", "tenant does not exist")
@@ -161,6 +175,7 @@ class Engine:
         if not (root / name).exists():
             wsmod.build_workspace(root, gen, [])
         now = _now()
+        owner_id = self.s.load_tenant_owners().get(tenant)
         conn = self.db.connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
@@ -171,9 +186,9 @@ class Engine:
                 conn.execute("ROLLBACK")
                 return self.sync_tenant(tenant, autovivify=False)
             conn.execute(
-                "INSERT INTO tenants(tenant, current_gen, current_dir, next_gen, status, created_at) "
-                "VALUES (?,?,?,?, 'ok', ?)",
-                (tenant, gen, name, gen + 1, now),
+                "INSERT INTO tenants(tenant, current_gen, current_dir, next_gen, status, "
+                "owner_id, created_at) VALUES (?,?,?,?, 'ok', ?,?)",
+                (tenant, gen, name, gen + 1, owner_id, now),
             )
             conn.execute(
                 "INSERT INTO workspaces(tenant, gen, dir_name, status, source, note_count, created_at) "
@@ -195,6 +210,7 @@ class Engine:
             "current_dir": name,
             "next_gen": gen + 1,
             "status": "ok",
+            "owner_id": owner_id,
             "created_at": now,
         }
 
@@ -218,43 +234,121 @@ class Engine:
         conn = self.db.connect()
         try:
             rows = conn.execute(
-                "SELECT tenant, current_gen, current_dir, next_gen, status, created_at "
+                "SELECT tenant, current_gen, current_dir, next_gen, status, owner_id, created_at "
                 "FROM tenants ORDER BY tenant"
             ).fetchall()
             return [dict(r) for r in rows]
         finally:
             conn.close()
 
+    def require_tenant_owner(self, tenant: str, actor_id: str) -> None:
+        """Owner-only guard for management endpoints (uploads, quota, snapshots,
+        restores, workspace reclamation, tenant status)."""
+        conn = self.db.connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            self.sharing.require_owner(conn, tenant, actor_id)
+            conn.execute("COMMIT")
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            conn.close()
+
     # -------------------------------------------------------------- admission
-    def admit(self, tenant: str, operation: str, request_id: str, kind: str) -> Admission:
+    def admit(self, tenant: str, operation: str, request_id: str, kind: str,
+              actor_id: str) -> Admission:
         """Fix the tenant's current generation for one request, durably.
 
         Returns an existing admission for a replayed request id rather than
         re-routing it (a retried write must stay on its original generation and
         therefore be rejected after a switch, not silently re-admitted).
+
+        Identity/tenancy gate: the tenant must have a deployment-configured
+        owner, and the caller (the gateway-verified ``actor_id``) must be the
+        owner or hold at least one grant.  The check runs inside the admission
+        write transaction, so unauthenticated/unauthorized callers never reach
+        any resource.
         """
         validate_tenant(tenant)
         conn = self.db.connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
             prior = conn.execute(
-                "SELECT tenant, gen, kind, operation FROM request_log WHERE request_id=?",
+                "SELECT tenant, gen, kind, operation, actor_id FROM request_log WHERE request_id=?",
                 (request_id,),
             ).fetchone()
             if prior is not None:
                 conn.execute("COMMIT")
                 if prior["tenant"] != tenant:
                     raise ApiError(409, "request_id_conflict", "request id used by another tenant")
+                if prior["actor_id"] != actor_id:
+                    raise ApiError(
+                        409,
+                        "request_id_conflict",
+                        "request id was first used by a different caller",
+                    )
                 path = self.s.workspace_path(tenant, int(prior["gen"]))
                 return Admission(
-                    tenant, int(prior["gen"]), path, request_id, prior["kind"], replayed=True
+                    tenant, int(prior["gen"]), path, request_id, prior["kind"],
+                    replayed=True, actor_id=actor_id,
                 )
             trow = conn.execute(
-                "SELECT current_gen, current_dir FROM tenants WHERE tenant=?", (tenant,)
+                "SELECT current_gen, current_dir, owner_id FROM tenants WHERE tenant=?", (tenant,)
             ).fetchone()
             if trow is None:
                 conn.execute("ROLLBACK")
                 raise ApiError(404, "tenant_not_found", "tenant does not exist")
+            if not trow["owner_id"]:
+                conn.execute("ROLLBACK")
+                raise ApiError(
+                    403,
+                    "tenant_owner_not_configured",
+                    "the tenant has no configured owner; its resources are not accessible",
+                )
+            if actor_id != trow["owner_id"]:
+                member = conn.execute(
+                    "SELECT 1 FROM note_grants WHERE tenant=? AND user_id=? LIMIT 1",
+                    (tenant, actor_id),
+                ).fetchone()
+                if member is None:
+                    # A member whose grants were all revoked may still replay a
+                    # draft they already submitted: the draft endpoint's
+                    # idempotency record is authoritative for that case, and it
+                    # never performs another write.  Everything else is refused.
+                    if operation == "submit_draft":
+                        prior_draft = conn.execute(
+                            "SELECT 1 FROM draft_submissions "
+                            "WHERE tenant=? AND submitter_id=? LIMIT 1",
+                            (tenant, actor_id),
+                        ).fetchone()
+                        if prior_draft is not None:
+                            gen = int(trow["current_gen"])
+                            path = self.s.workspace_path(tenant, gen)
+                            if not path.exists():
+                                conn.execute("ROLLBACK")
+                                raise ApiError(
+                                    503, "workspace_unavailable", "workspace file is missing"
+                                )
+                            conn.execute(
+                                "INSERT INTO request_log(request_id, tenant, gen, kind, operation, "
+                                "state, owner_boot, actor_id, accepted_at) "
+                                "VALUES (?,?,?,?,?,'accepted',?,?,?)",
+                                (request_id, tenant, gen, kind, operation,
+                                 self.boot_id, actor_id, _now()),
+                            )
+                            conn.execute("COMMIT")
+                            return Admission(
+                                tenant, gen, path, request_id, kind,
+                                replayed=False, actor_id=actor_id,
+                            )
+                    conn.execute("ROLLBACK")
+                    raise ApiError(
+                        403, "access_denied", "the caller has no access to this tenant"
+                    )
             gen = int(trow["current_gen"])
             path = self.s.workspace_path(tenant, gen)
             if not path.exists():
@@ -262,8 +356,8 @@ class Engine:
                 raise ApiError(503, "workspace_unavailable", "workspace file is missing")
             conn.execute(
                 "INSERT INTO request_log(request_id, tenant, gen, kind, operation, state, "
-                "owner_boot, accepted_at) VALUES (?,?,?,?,?,'accepted',?,?)",
-                (request_id, tenant, gen, kind, operation, self.boot_id, _now()),
+                "owner_boot, actor_id, accepted_at) VALUES (?,?,?,?,?,'accepted',?,?,?)",
+                (request_id, tenant, gen, kind, operation, self.boot_id, actor_id, _now()),
             )
             conn.execute("COMMIT")
         except Exception:
@@ -274,7 +368,7 @@ class Engine:
             raise
         finally:
             conn.close()
-        return Admission(tenant, gen, path, request_id, kind, replayed=False)
+        return Admission(tenant, gen, path, request_id, kind, replayed=False, actor_id=actor_id)
 
     def _log_state(
         self,
@@ -387,6 +481,9 @@ class Engine:
                     error="note_not_found", finish=True,
                 )
                 raise ApiError(404, "note_not_found", "note does not exist")
+            # Visibility gate inside the same transaction, before any content is
+            # serialized: a non-reader gets no note body and no attachment data.
+            self.sharing.require_note_read(conn, adm.tenant, adm.actor_id, note_id)
             note["attachments"] = self._attachments_in_txn(conn, adm.tenant, adm.gen, note_id)
             result = {"note": note, "workspace_gen": adm.gen}
             conn.execute(
@@ -471,6 +568,8 @@ class Engine:
                     error="note_not_found", finish=True,
                 )
                 raise ApiError(404, "note_not_found", "note does not exist")
+            # Must be visible before the streaming mark and the first byte.
+            self.sharing.require_note_read(conn, adm.tenant, adm.actor_id, note_id)
             note = dict(row)
             note["attachments"] = self._attachments_in_txn(conn, adm.tenant, adm.gen, note_id)
             conn.execute(
@@ -526,10 +625,17 @@ class Engine:
                 ).fetchall()
             finally:
                 pass  # connection close detaches
+            # Same visibility rule as single-note reads: members only see the
+            # notes they hold a grant on; the owner sees everything.
+            visible = self.sharing.visible_note_ids(conn, adm.tenant, adm.actor_id)
+            if visible is not None:
+                notes = [n for n in notes if n["note_id"] in visible]
             by_note: dict[str, list[dict]] = {}
             for a in att_rows:
                 d = dict(a)
                 nid = d.pop("note_id")
+                if visible is not None and nid not in visible:
+                    continue
                 by_note.setdefault(nid, []).append(d)
             for note in notes:
                 note["attachments"] = by_note.get(note["note_id"], [])
@@ -636,6 +742,12 @@ class Engine:
                 error=exc.code, finish=True,
             )
             raise
+        except SharingError as exc:
+            self._log_state(
+                adm.request_id, "rejected", http_status=exc.status,
+                error=exc.code, finish=True,
+            )
+            raise ApiError(exc.status, exc.code, exc.message, **exc.extra) from exc
         except _Abort as abort:
             self._log_state(
                 adm.request_id, "rejected", http_status=abort.status,
@@ -655,6 +767,8 @@ class Engine:
         now = _now()
 
         def apply(conn):
+            # Note creation (and any attachment write it carries) is owner-only.
+            self.sharing.require_owner(conn, adm.tenant, adm.actor_id)
             conn.execute(
                 "INSERT INTO ws.notes(note_id, title, body, version, updated_at) VALUES (?,?,?,1,?)",
                 (note_id, title, body, now),
@@ -701,6 +815,13 @@ class Engine:
             ).fetchone()
             if row is None:
                 raise _Abort(404, "note_not_found", "note does not exist")
+            # Text edits require the editor role (the owner is implicitly an
+            # editor).  Checked inside the fenced transaction, so a write whose
+            # grant is revoked before it commits is rejected rather than applied.
+            try:
+                self.sharing.require_note_edit(conn, adm.tenant, adm.actor_id, note_id)
+            except SharingError as exc:
+                raise _Abort(exc.status, exc.code, exc.message, **exc.extra) from exc
             if int(row["version"]) != int(expected_version):
                 raise _Abort(
                     409,
@@ -1516,6 +1637,7 @@ class Engine:
             "current_gen": trow["current_gen"],
             "current_dir": trow["current_dir"],
             "status": trow["status"],
+            "owner_id": trow["owner_id"],
             "workspaces": [dict(r) for r in wss],
             "streaming_by_gen": {int(r["gen"]): int(r["n"]) for r in stream},
         }

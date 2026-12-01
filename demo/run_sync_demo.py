@@ -55,7 +55,7 @@ def main() -> None:
     try:
         import httpx
 
-        c = httpx.Client(base_url=srv.base, timeout=30)
+        c = srv.client()
 
         banner("1. Seed two notes through the ordinary API")
         for nid, title, body in [("note-1", "Title 1", "Body 1"), ("note-2", "Title 2", "Body 2")]:

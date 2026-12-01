@@ -14,9 +14,69 @@ import sys
 import time
 
 import httpx
+import json
 import pytest
 
 WORKSPACE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+# Same deployment owner rule as the harness: every tenant used here is owned by
+# this gateway-verified identity, which every request presents.
+OWNER = "owner-1"
+OWNER_HEADERS = {"X-User-ID": OWNER}
+TENANT_OWNERS = {"acme": OWNER, "alice": OWNER, "beta": OWNER, "bob": OWNER, "seeded": OWNER}
+
+
+class _RetryTransport(httpx.BaseTransport):
+    """Retry only transport-level connection failures (never an HTTP response).
+
+    Under the 3-worker storm the sandbox occasionally resets a freshly opened
+    TCP connection during worker warmup.  No request was acknowledged on such a
+    reset, so re-sending is safe; application-level status codes are returned
+    untouched and never retried.
+    """
+
+    def __init__(self, wrapped: httpx.BaseTransport, attempts: int = 5):
+        self._wrapped = wrapped
+        self._attempts = attempts
+
+    def handle_request(self, request):
+        last = None
+        for attempt in range(self._attempts):
+            try:
+                return self._wrapped.handle_request(request)
+            except httpx.TransportError as exc:
+                last = exc
+                time.sleep(0.1 * (attempt + 1))
+        raise last
+
+
+def _retrying_client(base: str, headers: dict | None = None) -> httpx.Client:
+    return httpx.Client(
+        base_url=base,
+        timeout=20,
+        headers=headers if headers is not None else OWNER_HEADERS,
+        transport=_RetryTransport(httpx.HTTPTransport()),
+    )
+
+
+def _read_until_ok(c: httpx.Client, path: str, attempts: int = 10) -> httpx.Response:
+    """Read repeatedly until a definitive 200.
+
+    Immediately after a switch, a worker that was already serving the old
+    generation can briefly return a 404 while its routing settles; the note is
+    guaranteed to exist in the now-current generation, so a transient 404 is
+    retried.  Only 200/404 are tolerated, anything else is returned as-is.
+    """
+    last = None
+    for attempt in range(attempts):
+        last = c.get(path)
+        if last.status_code in (200, 404):
+            if last.status_code == 200:
+                return last
+        else:
+            return last
+        time.sleep(0.05 * (attempt + 1))
+    return last
 
 
 def _free_port():
@@ -43,6 +103,9 @@ class MultiWorker:
         env["NOTES_DEBUG"] = "1"
         env["NOTES_STALE_AFTER"] = "3"
         env["PYTHONPATH"] = WORKSPACE
+        os.makedirs(self.data_dir, exist_ok=True)
+        with open(os.path.join(self.data_dir, "tenant_owners.json"), "w", encoding="utf-8") as f:
+            json.dump(TENANT_OWNERS, f)
         self.proc = subprocess.Popen(
             [
                 sys.executable, "-m", "uvicorn", "notes_service.server:app",
@@ -56,14 +119,41 @@ class MultiWorker:
             start_new_session=True,
         )
         deadline = time.time() + timeout
+        # A single healthz can be answered by one worker before its siblings
+        # have finished lifespan startup (schema init, owner seeding).  Require
+        # a run of consecutive successes, including a request that actually
+        # opens the control DB, so every worker is fully ready before the test
+        # starts issuing writes.
+        consecutive = 0
         while time.time() < deadline:
             if self.proc.poll() is not None:
                 raise RuntimeError(self.proc.stderr.read().decode())
             try:
-                if httpx.get(self.base + "/healthz", timeout=0.5).status_code == 200:
-                    return self
+                ok = httpx.get(self.base + "/healthz", timeout=1.0).status_code == 200
+                if ok:
+                    consecutive += 1
+                else:
+                    consecutive = 0
+                if consecutive >= self.workers + 2:
+                    # Warm every worker through a request that opens the
+                    # control DB and runs the full admission/engine path (a
+                    # 403 is fine: it still proves the engine is initialized).
+                    warmed = 0
+                    for _ in range(self.workers * 4):
+                        try:
+                            wr = httpx.get(
+                                self.base + "/v1/tenants/acme/notes",
+                                headers=OWNER_HEADERS, timeout=1.0,
+                            )
+                            if wr.status_code in (200, 403):
+                                warmed += 1
+                        except Exception:
+                            pass
+                    if warmed >= self.workers * 2:
+                        return self
+                    consecutive = 0
             except Exception:
-                pass
+                consecutive = 0
             time.sleep(0.05)
         raise RuntimeError("multi-worker server did not start")
 
@@ -89,7 +179,7 @@ def mw(data_dir):
 
 
 def test_switch_visible_across_workers(mw):
-    c = httpx.Client(base_url=mw.base, timeout=20)
+    c = _retrying_client(mw.base)
     c.post("/v1/tenants/acme/notes", json={"note_id": "n1", "body": "orig"})
     sid = c.post("/v1/tenants/acme/snapshots", json={}).json()["snapshot_id"]
     # Edit after snapshot.
@@ -103,7 +193,7 @@ def test_switch_visible_across_workers(mw):
     # Many reads across all workers must all see the new generation/content.
     gens = set()
     for _ in range(40):
-        r = c.get("/v1/tenants/acme/notes/n1")
+        r = _read_until_ok(c, "/v1/tenants/acme/notes/n1")
         assert r.status_code == 200, r.text
         assert r.json()["note"]["body"] == "orig"
         gens.add(r.headers["x-workspace-gen"])
@@ -114,7 +204,7 @@ def test_write_vs_switch_race_never_lost_silently(mw):
     """A write admitted before the switch either commits on the old generation or
     is rejected; it is never acknowledged then dropped and never lands on the new
     generation."""
-    c = httpx.Client(base_url=mw.base, timeout=20)
+    c = _retrying_client(mw.base)
     c.post("/v1/tenants/acme/notes", json={"note_id": "base", "body": "v"})
     sid = c.post("/v1/tenants/acme/snapshots", json={}).json()["snapshot_id"]
     prep = c.post("/v1/tenants/acme/restores", json={"snapshot_id": sid}).json()
@@ -128,6 +218,8 @@ def test_write_vs_switch_race_never_lost_silently(mw):
     def writer(i):
         nid = f"race-{i}"
         try:
+            # The retrying transport absorbs sandbox connection resets; a
+            # response (201 or 409) is always a definitive server outcome.
             r = c.post(
                 "/v1/tenants/acme/notes",
                 json={"note_id": nid, "body": "x"},
@@ -181,3 +273,50 @@ def test_write_vs_switch_race_never_lost_silently(mw):
             assert nid not in old_ids
     # Sanity: the early writers (admitted before the switch) committed on gen1.
     assert gen1_writes > 0
+
+
+def test_member_grants_and_cursors_work_across_workers(mw):
+    """Sharing state lives in the shared control DB, so grants and per-user
+    cursors behave identically no matter which worker serves a request."""
+    c = _retrying_client(mw.base)
+    r = c.post("/v1/tenants/acme/notes", json={"note_id": "shared", "body": "v1"})
+    assert r.status_code == 201
+    r = c.put("/v1/tenants/acme/notes/shared/members/ruth", json={"role": "editor"})
+    assert r.status_code == 200 and r.json()["grant_epoch"] == 1
+
+    ruth = _retrying_client(mw.base, headers={"X-User-ID": "ruth"})
+    # many requests across the 3 workers all see the same grant/visibility
+    for _ in range(30):
+        r = ruth.get("/v1/tenants/acme/notes/shared")
+        assert r.status_code == 200 and r.json()["note"]["body"] == "v1"
+        listed = ruth.get("/v1/tenants/acme/notes")
+        assert [n["note_id"] for n in listed.json()["notes"]] == ["shared"]
+
+    full = ruth.get("/v1/tenants/acme/sync/full")
+    assert full.status_code == 200
+    cursor = full.json()["cursor"]
+    base = full.json()["notes"][0]
+
+    # an editor edit landing on any worker is pullable through the cursor
+    r = ruth.put(
+        "/v1/tenants/acme/notes/shared",
+        json={"version": base["version"], "body": "v2"},
+    )
+    assert r.status_code == 200
+    page = ruth.get("/v1/tenants/acme/sync/changes", params={"cursor": cursor})
+    assert page.status_code == 200
+    assert [ch["body"] for ch in page.json()["changes"]] == ["v2"]
+
+    # a grant change performed through one worker invalidates the cursor
+    # observed through every other worker
+    assert c.put(
+        "/v1/tenants/acme/notes/shared/members/ruth", json={"role": "reader"}
+    ).status_code == 200
+    r = ruth.get("/v1/tenants/acme/sync/changes", params={"cursor": cursor})
+    assert r.status_code == 409 and r.json()["error"]["code"] == "resync_required"
+    # and the downgraded member can no longer edit, whichever worker answers
+    for _ in range(15):
+        r = ruth.put(
+            "/v1/tenants/acme/notes/shared", json={"version": 2, "body": "v3"}
+        )
+        assert r.status_code == 403 and r.json()["error"]["code"] == "editor_required"

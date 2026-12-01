@@ -12,8 +12,17 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from . import lifecycle, pause
 from .attachments import AttachmentError
-from .config import NOTE_ID_RE, REQUEST_ID_RE, SHA256_RE, UPLOAD_ID_RE, Settings, validate_tenant
+from .config import (
+    NOTE_ID_RE,
+    REQUEST_ID_RE,
+    SHA256_RE,
+    UPLOAD_ID_RE,
+    Settings,
+    validate_tenant,
+    validate_user_id,
+)
 from .engine import Admission, ApiError, Engine
+from .sharing import SharingError
 from .sync import SyncError
 
 TENANT = "tenant"
@@ -23,6 +32,23 @@ def _err(exc: ApiError) -> JSONResponse:
     body = {"error": {"code": exc.code, "message": exc.message}}
     body["error"].update(exc.extra)
     return JSONResponse(body, status_code=exc.status)
+
+
+def _actor(request: Request) -> str:
+    """Return the gateway-verified operator identity from ``X-User-ID``.
+
+    The service runs behind a trusted entry point that authenticates callers and
+    overwrites this header, so it is treated as authoritative here.  A missing
+    or malformed identity is rejected before any tenant resource is touched.
+    """
+    raw = request.headers.get("x-user-id")
+    if raw is None or not raw.strip():
+        raise ApiError(401, "identity_required", "the X-User-ID header is required")
+    raw = raw.strip()
+    try:
+        return validate_user_id(raw)
+    except ValueError:
+        raise ApiError(401, "invalid_identity", "X-User-ID is malformed")
 
 
 def _tenant_from(request: Request) -> str:
@@ -185,10 +211,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         body["error"].update(exc.extra)
         return JSONResponse(body, status_code=exc.status)
 
+    @app.exception_handler(SharingError)
+    async def sharing_error_handler(request: Request, exc: SharingError):
+        body = {"error": {"code": exc.code, "message": exc.message}}
+        body["error"].update(exc.extra)
+        return JSONResponse(body, status_code=exc.status)
+
     # ------------------------------------------------------------------ notes
     @app.post("/v1/tenants/{tenant}/notes")
     async def create_note(request: Request):
         tenant = _tenant_from(request)
+        actor = _actor(request)
         rid = _request_id(request)
         body = await _read_json(request)
         _body_fields(body, {"note_id", "title", "body", "attachments"})
@@ -201,7 +234,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise ApiError(400, "invalid_body", "title and body must be strings")
         attachments = _attachment_specs(body)
         engine.sync_tenant(tenant)  # ensure the tenant exists (auto-provision)
-        adm = await asyncio.to_thread(engine.admit, tenant, "create_note", rid, "write")
+        adm = await asyncio.to_thread(engine.admit, tenant, "create_note", rid, "write", actor)
         token = _maybe_pause(engine, request, "after_admission", adm)
         await _run_gate(engine, token)
         result, status, replayed = await asyncio.to_thread(
@@ -216,6 +249,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.put("/v1/tenants/{tenant}/notes/{note_id}")
     async def update_note(request: Request, note_id: str):
         tenant = _tenant_from(request)
+        actor = _actor(request)
         rid = _request_id(request)
         if not NOTE_ID_RE.match(note_id):
             raise ApiError(400, "invalid_note_id", "note id is malformed")
@@ -232,7 +266,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise ApiError(400, "invalid_body", "body must be a string")
         attachments = _attachment_specs(body)
         engine.sync_tenant(tenant)
-        adm = await asyncio.to_thread(engine.admit, tenant, "update_note", rid, "write")
+        adm = await asyncio.to_thread(engine.admit, tenant, "update_note", rid, "write", actor)
         token = _maybe_pause(engine, request, "after_admission", adm)
         await _run_gate(engine, token)
         token2 = _maybe_pause(engine, request, "before_write_commit", adm)
@@ -248,9 +282,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     async def _read_note_impl(request: Request, note_id: str, stream: bool):
         tenant = _tenant_from(request)
+        actor = _actor(request)
         rid = _request_id(request)
         engine.sync_tenant(tenant)
-        adm = await asyncio.to_thread(engine.admit, tenant, "read_note", rid, "read")
+        adm = await asyncio.to_thread(engine.admit, tenant, "read_note", rid, "read", actor)
         token = _maybe_pause(engine, request, "after_admission", adm)
         await _run_gate(engine, token)
         if not stream:
@@ -305,13 +340,74 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/v1/tenants/{tenant}/notes")
     async def list_notes(request: Request):
         tenant = _tenant_from(request)
+        actor = _actor(request)
         rid = _request_id(request)
         engine.sync_tenant(tenant)
-        adm = await asyncio.to_thread(engine.admit, tenant, "list_notes", rid, "read")
+        adm = await asyncio.to_thread(engine.admit, tenant, "list_notes", rid, "read", actor)
         result, replayed = await asyncio.to_thread(engine.list_notes_read, adm)
         return JSONResponse(
             _with_meta(result, adm, replayed), headers=_routing_headers(adm)
         )
+
+    # ------------------------------------------------------------- member sharing
+    @app.put("/v1/tenants/{tenant}/notes/{note_id}/members/{user_id}")
+    async def put_note_member(request: Request, note_id: str, user_id: str):
+        """Owner grants/changes a reader or editor role for one note.
+
+        Re-submitting the identical setting is idempotent (``changed: false``);
+        a new grant or a role change invalidates the member's sync cursor.
+        """
+        tenant = _tenant_from(request)
+        actor = _actor(request)
+        if not NOTE_ID_RE.match(note_id):
+            raise ApiError(400, "invalid_note_id", "note id is malformed")
+        body = await _read_json(request, optional=True)
+        _body_fields(body, {"role"})
+        role = body.get("role")
+        if role not in ("reader", "editor"):
+            raise ApiError(400, "invalid_role", "role must be 'reader' or 'editor'")
+        engine.sync_tenant(tenant)
+        view = await asyncio.to_thread(
+            engine.sharing.put_grant, tenant, actor, note_id, user_id, role
+        )
+        return JSONResponse(view, status_code=200)
+
+    @app.delete("/v1/tenants/{tenant}/notes/{note_id}/members/{user_id}")
+    async def remove_note_member(request: Request, note_id: str, user_id: str):
+        """Owner revokes a member's grant on one note (idempotent)."""
+        tenant = _tenant_from(request)
+        actor = _actor(request)
+        if not NOTE_ID_RE.match(note_id):
+            raise ApiError(400, "invalid_note_id", "note id is malformed")
+        engine.sync_tenant(tenant)
+        view = await asyncio.to_thread(
+            engine.sharing.revoke_grant, tenant, actor, note_id, user_id
+        )
+        return JSONResponse(view, status_code=200)
+
+    @app.get("/v1/tenants/{tenant}/notes/{note_id}/members")
+    async def list_note_members(request: Request, note_id: str):
+        """Owner lists the member grants on one note."""
+        tenant = _tenant_from(request)
+        actor = _actor(request)
+        if not NOTE_ID_RE.match(note_id):
+            raise ApiError(400, "invalid_note_id", "note id is malformed")
+        engine.sync_tenant(tenant)
+        grants = await asyncio.to_thread(
+            engine.sharing.list_note_grants, tenant, actor, note_id
+        )
+        return {"note_id": note_id, "members": grants}
+
+    @app.get("/v1/tenants/{tenant}/members")
+    async def list_tenant_members(request: Request):
+        """Owner lists every member grant in the tenant."""
+        tenant = _tenant_from(request)
+        actor = _actor(request)
+        engine.sync_tenant(tenant)
+        grants = await asyncio.to_thread(
+            engine.sharing.list_tenant_grants, tenant, actor
+        )
+        return {"members": grants}
 
     # ----------------------------------------------------------- offline sync
     @app.get("/v1/tenants/{tenant}/sync/full")
@@ -319,9 +415,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         """First sync / resync: every note of the current workspace with its
         current version credential, plus the cursor matching this snapshot."""
         tenant = _tenant_from(request)
+        actor = _actor(request)
         rid = _request_id(request)
         engine.sync_tenant(tenant)
-        adm = await asyncio.to_thread(engine.admit, tenant, "sync_full", rid, "read")
+        adm = await asyncio.to_thread(engine.admit, tenant, "sync_full", rid, "read", actor)
         result, replayed = await asyncio.to_thread(engine.sync.full_sync, adm)
         return JSONResponse(_with_meta(result, adm, replayed), headers=_routing_headers(adm))
 
@@ -334,6 +431,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         from a full sync.
         """
         tenant = _tenant_from(request)
+        actor = _actor(request)
         rid = _request_id(request)
         cursor = request.query_params.get("cursor")
         if not cursor:
@@ -352,7 +450,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if page_limit < 1:
                 raise ApiError(400, "invalid_limit", "limit must be a positive integer")
         engine.sync_tenant(tenant)
-        adm = await asyncio.to_thread(engine.admit, tenant, "sync_changes", rid, "read")
+        adm = await asyncio.to_thread(engine.admit, tenant, "sync_changes", rid, "read", actor)
         result, replayed = await asyncio.to_thread(
             engine.sync.fetch_changes, adm, cursor, page_limit
         )
@@ -362,6 +460,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def submit_draft(request: Request):
         """Merge one offline draft against its base/current/draft values."""
         tenant = _tenant_from(request)
+        actor = _actor(request)
         rid = _request_id(request)
         body = await _read_json(request)
         _body_fields(
@@ -398,7 +497,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if text is not None:
             fields["body"] = text
         engine.sync_tenant(tenant)
-        adm = await asyncio.to_thread(engine.admit, tenant, "submit_draft", rid, "write")
+        adm = await asyncio.to_thread(engine.admit, tenant, "submit_draft", rid, "write", actor)
         token = _maybe_pause(engine, request, "after_admission", adm)
         await _run_gate(engine, token)
         result, status, replayed = await asyncio.to_thread(
@@ -445,7 +544,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/v1/tenants/{tenant}/snapshots")
     async def create_snapshot(request: Request):
         tenant = _tenant_from(request)
+        actor = _actor(request)
         engine.sync_tenant(tenant)
+        await asyncio.to_thread(engine.require_tenant_owner, tenant, actor)
         body = await _read_json(request, optional=True)
         _body_fields(body, {"snapshot_id"})
         hook = _control_hook(request, tenant)
@@ -457,19 +558,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/v1/tenants/{tenant}/snapshots")
     async def list_snapshots(request: Request):
         tenant = _tenant_from(request)
+        actor = _actor(request)
         engine.sync_tenant(tenant)
+        await asyncio.to_thread(engine.require_tenant_owner, tenant, actor)
         return {"snapshots": await asyncio.to_thread(engine.list_snapshots, tenant)}
 
     @app.delete("/v1/tenants/{tenant}/snapshots/{snapshot_id}")
     async def reclaim_snapshot(request: Request, snapshot_id: str):
         tenant = _tenant_from(request)
+        actor = _actor(request)
+        engine.sync_tenant(tenant)
+        await asyncio.to_thread(engine.require_tenant_owner, tenant, actor)
         return await asyncio.to_thread(engine.reclaim_snapshot, tenant, snapshot_id)
 
     # --------------------------------------------------------------- restores
     @app.post("/v1/tenants/{tenant}/restores")
     async def prepare_restore(request: Request):
         tenant = _tenant_from(request)
+        actor = _actor(request)
         engine.sync_tenant(tenant)
+        await asyncio.to_thread(engine.require_tenant_owner, tenant, actor)
         body = await _read_json(request)
         _body_fields(body, {"snapshot_id", "restore_id"})
         snapshot_id = body.get("snapshot_id")
@@ -488,12 +596,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/v1/tenants/{tenant}/restores/{restore_id}")
     async def get_restore(request: Request, restore_id: str):
         tenant = _tenant_from(request)
+        actor = _actor(request)
+        engine.sync_tenant(tenant)
+        await asyncio.to_thread(engine.require_tenant_owner, tenant, actor)
         return await asyncio.to_thread(engine.get_restore, tenant, restore_id)
 
     @app.post("/v1/tenants/{tenant}/restores/{restore_id}/switch")
     async def switch_restore(request: Request, restore_id: str):
         tenant = _tenant_from(request)
+        actor = _actor(request)
         engine.sync_tenant(tenant)
+        await asyncio.to_thread(engine.require_tenant_owner, tenant, actor)
         hook = _control_hook(request, tenant)
         result = await asyncio.to_thread(engine.switch_restore, tenant, restore_id, hook)
         return JSONResponse(result, status_code=200)
@@ -501,13 +614,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.delete("/v1/tenants/{tenant}/restores/{restore_id}")
     async def discard_restore(request: Request, restore_id: str):
         tenant = _tenant_from(request)
+        actor = _actor(request)
+        engine.sync_tenant(tenant)
+        await asyncio.to_thread(engine.require_tenant_owner, tenant, actor)
         return await asyncio.to_thread(engine.discard_restore, tenant, restore_id)
 
     # -------------------------------------------------------------- management
     @app.get("/v1/tenants/{tenant}")
     async def tenant_status(request: Request):
         tenant = _tenant_from(request)
+        actor = _actor(request)
         engine.sync_tenant(tenant)
+        await asyncio.to_thread(engine.require_tenant_owner, tenant, actor)
         return await asyncio.to_thread(engine.tenant_status, tenant)
 
     # -------------------------------------------------------------- attachments
@@ -515,6 +633,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def create_upload(request: Request):
         """Declare (client upload id, byte length, sha256) and reserve quota."""
         tenant = _tenant_from(request)
+        actor = _actor(request)
         body = await _read_json(request)
         _body_fields(body, {"upload_id", "size_bytes", "sha256", "filename", "media_type"})
         upload_id = body.get("upload_id")
@@ -527,6 +646,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not isinstance(sha256, str) or not SHA256_RE.match(sha256):
             raise ApiError(400, "invalid_sha256", "sha256 must be 64 lowercase hex characters")
         engine.sync_tenant(tenant)
+        await asyncio.to_thread(engine.require_tenant_owner, tenant, actor)
         view = await asyncio.to_thread(
             engine.attachments.create_upload, tenant, upload_id, size_bytes, sha256
         )
@@ -535,8 +655,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/v1/tenants/{tenant}/uploads/{upload_id}")
     async def get_upload(request: Request, upload_id: str):
         tenant = _tenant_from(request)
+        actor = _actor(request)
         if not UPLOAD_ID_RE.match(upload_id):
             raise ApiError(400, "invalid_upload_id", "upload id is malformed")
+        engine.sync_tenant(tenant)
+        await asyncio.to_thread(engine.require_tenant_owner, tenant, actor)
         return await asyncio.to_thread(engine.attachments.get_upload, tenant, upload_id)
 
     @app.put("/v1/tenants/{tenant}/uploads/{upload_id}/content")
@@ -545,8 +668,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         stalled client never blocks other note requests (all disk/DB work runs
         in worker threads)."""
         tenant = _tenant_from(request)
+        actor = _actor(request)
         if not UPLOAD_ID_RE.match(upload_id):
             raise ApiError(400, "invalid_upload_id", "upload id is malformed")
+        engine.sync_tenant(tenant)
+        await asyncio.to_thread(engine.require_tenant_owner, tenant, actor)
         # Cheap pre-check so an unusable credential is rejected before bytes.
         view = await asyncio.to_thread(engine.attachments.get_upload, tenant, upload_id)
         if view["status"] == "cancelled":
@@ -630,42 +756,54 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/v1/tenants/{tenant}/uploads/{upload_id}/cancel")
     async def cancel_upload(request: Request, upload_id: str):
         tenant = _tenant_from(request)
+        actor = _actor(request)
         if not UPLOAD_ID_RE.match(upload_id):
             raise ApiError(400, "invalid_upload_id", "upload id is malformed")
+        engine.sync_tenant(tenant)
+        await asyncio.to_thread(engine.require_tenant_owner, tenant, actor)
         return await asyncio.to_thread(engine.attachments.cancel_upload, tenant, upload_id)
 
     @app.get("/v1/tenants/{tenant}/quota")
     async def get_quota(request: Request):
         tenant = _tenant_from(request)
+        actor = _actor(request)
         engine.sync_tenant(tenant)
+        await asyncio.to_thread(engine.require_tenant_owner, tenant, actor)
         return await asyncio.to_thread(engine.attachments.usage, tenant)
 
     @app.put("/v1/tenants/{tenant}/quota")
     async def set_quota(request: Request):
         tenant = _tenant_from(request)
+        actor = _actor(request)
         body = await _read_json(request)
         _body_fields(body, {"quota_bytes"})
         quota = body.get("quota_bytes")
         if isinstance(quota, bool) or not isinstance(quota, int) or quota < 0:
             raise ApiError(400, "invalid_quota", "quota_bytes must be a non-negative integer")
         engine.sync_tenant(tenant)
+        await asyncio.to_thread(engine.require_tenant_owner, tenant, actor)
         return await asyncio.to_thread(engine.attachments.set_quota, tenant, quota)
 
     @app.post("/v1/tenants/{tenant}/reclaim-attachments")
     async def reclaim_attachments(request: Request):
         tenant = _tenant_from(request)
+        actor = _actor(request)
+        engine.sync_tenant(tenant)
+        await asyncio.to_thread(engine.require_tenant_owner, tenant, actor)
         return await asyncio.to_thread(engine.attachments.reclaim_orphans, tenant)
 
     @app.get("/v1/tenants/{tenant}/notes/{note_id}/attachments/{attachment_id}/download")
     async def download_attachment(request: Request, note_id: str, attachment_id: str):
         """Serve blob bytes through a *current* note association; the blob is
         pinned for the response lifetime so concurrent reclamation cannot unlink
-        it mid-download."""
+        it mid-download.  The caller must currently be able to read the note,
+        and that check commits before any byte is sent."""
         tenant = _tenant_from(request)
+        actor = _actor(request)
         if not NOTE_ID_RE.match(note_id) or not NOTE_ID_RE.match(attachment_id):
             raise ApiError(400, "invalid_attachment_id", "note or attachment id is malformed")
         info = await asyncio.to_thread(
-            engine.attachments.open_download, tenant, note_id, attachment_id
+            engine.attachments.open_download, tenant, note_id, attachment_id, actor
         )
         # Optional debug gate: the download pin is already taken atomically with
         # the association check, so pausing here keeps the blob pinned while the
@@ -717,8 +855,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/v1/tenants/{tenant}/workspaces/{gen}/reclaim")
     async def reclaim_workspace(request: Request, gen: int):
         tenant = _tenant_from(request)
+        actor = _actor(request)
         body = await _read_json(request, optional=True)
         force = bool(body.get("force", False))
+        engine.sync_tenant(tenant)
+        await asyncio.to_thread(engine.require_tenant_owner, tenant, actor)
         return await asyncio.to_thread(engine.reclaim_workspace, tenant, gen, force)
 
     @app.get("/v1/tenants")

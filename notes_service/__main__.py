@@ -37,6 +37,12 @@ def main() -> None:
         default=None,
         help="maximum number of changes delivered per sync page (env NOTES_SYNC_PAGE_LIMIT)",
     )
+    parser.add_argument(
+        "--tenant-owners-file",
+        default=None,
+        help="JSON file mapping tenant id to owner user id (env NOTES_TENANT_OWNERS_FILE; "
+        "default <data-dir>/tenant_owners.json)",
+    )
     args = parser.parse_args()
 
     os.environ["NOTES_DATA_DIR"] = str(args.data_dir)
@@ -49,6 +55,8 @@ def main() -> None:
         os.environ["NOTES_SYNC_CHANGE_RETENTION"] = str(args.sync_change_retention)
     if args.sync_page_limit is not None:
         os.environ["NOTES_SYNC_PAGE_LIMIT"] = str(args.sync_page_limit)
+    if args.tenant_owners_file is not None:
+        os.environ["NOTES_TENANT_OWNERS_FILE"] = str(args.tenant_owners_file)
 
     import uvicorn
 

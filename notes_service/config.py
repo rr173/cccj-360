@@ -13,12 +13,21 @@ NOTE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 UPLOAD_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+# Operator identities arrive through the trusted gateway's X-User-ID header.
+USER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+GRANT_ROLES = ("reader", "editor")
 
 
 def validate_tenant(tenant: str) -> str:
     if not isinstance(tenant, str) or not TENANT_RE.match(tenant):
         raise ValueError("invalid tenant id")
     return tenant
+
+
+def validate_user_id(user_id: str) -> str:
+    if not isinstance(user_id, str) or not USER_ID_RE.match(user_id):
+        raise ValueError("invalid user id")
+    return user_id
 
 
 @dataclass
@@ -107,6 +116,46 @@ class Settings:
     # this file is only an optional deployment-time seed, applied at startup.
     def seed_quota_file(self) -> Path:
         return self.data_dir / "tenant_quotas.json"
+
+    # Deployment-time mapping of tenant -> owner user id.  The same rule is
+    # re-applied at every startup to existing and freshly provisioned tenants;
+    # ownership is never derived from request data.
+    def tenant_owners_file(self) -> Path:
+        return Path(
+            os.environ.get("NOTES_TENANT_OWNERS_FILE", str(self.data_dir / "tenant_owners.json"))
+        )
+
+    def load_tenant_owners(self) -> dict[str, str]:
+        """Return the configured ``{tenant: owner_user_id}`` mapping.
+
+        A JSON object is the canonical form.  A JSON array of
+        ``{"tenant": ..., "owner": ...}`` entries is also accepted.  Malformed
+        entries are skipped rather than failing startup, so a bad line cannot
+        silently downgrade another tenant's configured owner.
+        """
+        path = self.tenant_owners_file()
+        if not path.exists():
+            return {}
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        out: dict[str, str] = {}
+        entries: list = []
+        if isinstance(raw, dict):
+            entries = list(raw.items())
+        elif isinstance(raw, list):
+            for item in raw:
+                if isinstance(item, dict) and "tenant" in item and "owner" in item:
+                    entries.append((item["tenant"], item["owner"]))
+        for tenant, owner in entries:
+            try:
+                validate_tenant(str(tenant))
+                validate_user_id(str(owner))
+            except ValueError:
+                continue
+            out[str(tenant)] = str(owner)
+        return out
 
     def load_seed_quotas(self) -> dict[str, int]:
         path = self.seed_quota_file()

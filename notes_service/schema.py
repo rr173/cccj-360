@@ -18,7 +18,7 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -32,6 +32,7 @@ CREATE TABLE IF NOT EXISTS tenants (
     current_dir  TEXT NOT NULL,
     next_gen     INTEGER NOT NULL,
     status       TEXT NOT NULL DEFAULT 'ok',   -- ok | corrupt
+    owner_id     TEXT,                          -- deployment-configured owner user
     created_at   REAL NOT NULL
 );
 
@@ -93,6 +94,7 @@ CREATE TABLE IF NOT EXISTS request_log (
     result_json    TEXT,
     error          TEXT,
     owner_boot     TEXT,
+    actor_id       TEXT,             -- verified X-User-ID of the admitting caller
     accepted_at    REAL NOT NULL,
     finished_at    REAL
 );
@@ -292,6 +294,79 @@ CREATE INDEX IF NOT EXISTS idx_note_versions_credential
 CREATE INDEX IF NOT EXISTS idx_note_changes_cursor
     ON note_changes(tenant, gen, seq);
 CREATE INDEX IF NOT EXISTS idx_drafts_tenant ON draft_submissions(tenant, draft_id);
+
+-- ------------------------------------------------------------- member sharing
+-- Per-note member grants.  A row is one (tenant, note, user) authorization:
+--   reader -> may read/sync/download the note and its current attachments;
+--   editor -> reader rights plus text edits through the update/draft APIs.
+-- Grants are keyed by note id only, not workspace generation: when a workspace
+-- is restored into a new generation the same note ids keep their current
+-- grants, and snapshot contents never restore old grants.  Every grant change
+-- (insert, role change, revoke) bumps ``grant_epoch`` for that member's note,
+-- which invalidates the member's sync cursor and any outstanding draft
+-- credentials for the note.
+CREATE TABLE IF NOT EXISTS note_grants (
+    tenant       TEXT NOT NULL,
+    note_id      TEXT NOT NULL,
+    user_id      TEXT NOT NULL,
+    role         TEXT NOT NULL,            -- reader | editor
+    grant_epoch  INTEGER NOT NULL DEFAULT 1,
+    created_at   REAL NOT NULL,
+    updated_at   REAL NOT NULL,
+    PRIMARY KEY (tenant, note_id, user_id)
+);
+
+-- Per-(tenant, user) view of the change log.  Each member has an independent
+-- watermark: full sync stamps the highest seq at delivery time, and a change
+-- row becomes the member's next delivery only once it is visible to them, so
+-- a member can never skip over a not-yet-delivered visible change.  The row
+-- also carries the ``grant_epoch`` the cursor was issued under; any grant
+-- change for the member invalidates the cursor (the row is deleted, and the
+-- next changes call demands a fresh full sync).
+CREATE TABLE IF NOT EXISTS sync_cursors (
+    tenant       TEXT NOT NULL,
+    user_id      TEXT NOT NULL,
+    gen          INTEGER NOT NULL,
+    seq          INTEGER NOT NULL,
+    grant_epoch  INTEGER NOT NULL,
+    issued_at    REAL NOT NULL,
+    PRIMARY KEY (tenant, user_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_note_grants_user ON note_grants(tenant, user_id);
+CREATE INDEX IF NOT EXISTS idx_note_grants_note ON note_grants(tenant, note_id);
+
+-- Per-member high-water mark of grant epochs.  Grant rows are deleted on
+-- revoke, but the watermark survives, so a re-grant (even of the same role)
+-- always starts a strictly higher epoch and can never resurrect a cursor or
+-- credential claim from before the revoke.
+CREATE TABLE IF NOT EXISTS grant_epochs (
+    tenant       TEXT NOT NULL,
+    user_id      TEXT NOT NULL,
+    next_epoch   INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (tenant, user_id)
+);
+
+-- Per-member claims on version credentials delivered through read/sync.  A
+-- draft from a member is only accepted with a credential the member claimed
+-- while their *current* continuous grant was in force: the claim's
+-- grant_epoch must equal the grant row's current epoch.  Any permission
+-- change bumps the epoch, so credentials obtained before it must be
+-- re-claimed via a fresh read/sync.  The owner is identity-based and needs
+-- no claims.
+CREATE TABLE IF NOT EXISTS credential_claims (
+    tenant       TEXT NOT NULL,
+    user_id      TEXT NOT NULL,
+    gen          INTEGER NOT NULL,
+    note_id      TEXT NOT NULL,
+    credential   TEXT NOT NULL,
+    grant_epoch  INTEGER NOT NULL,
+    claimed_at   REAL NOT NULL,
+    PRIMARY KEY (tenant, user_id, credential)
+);
+
+CREATE INDEX IF NOT EXISTS idx_credential_claims_user
+    ON credential_claims(tenant, user_id, note_id);
 """
 
 
@@ -323,9 +398,29 @@ class Database:
         conn = self.connect()
         try:
             conn.executescript(SCHEMA)
+            # In-place migrations for control databases created before the
+            # member-sharing schema (their CREATE TABLE statements lack the
+            # new columns).
+            self._add_column_if_missing(conn, "tenants", "owner_id", "TEXT")
+            self._add_column_if_missing(
+                conn, "draft_submissions", "submitter_id", "TEXT"
+            )
+            self._add_column_if_missing(conn, "request_log", "actor_id", "TEXT")
             conn.execute(
                 "INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', ?)",
                 (str(SCHEMA_VERSION),),
             )
+            conn.execute(
+                "UPDATE meta SET value=? WHERE key='schema_version'",
+                (str(SCHEMA_VERSION),),
+            )
         finally:
             conn.close()
+
+    @staticmethod
+    def _add_column_if_missing(
+        conn: sqlite3.Connection, table: str, column: str, decl: str
+    ) -> None:
+        cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        if column not in cols:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
